@@ -46,15 +46,15 @@ function normalizeExpenseOrders(orders) {
   return orders.map(normalizeExpenseOrder).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
 }
 
-async function readExpenseOrders() {
+async function readExpenseOrders({ queryFn = query } = {}) {
   if (!hasDatabase()) return { storageReady: false, orders: [] };
-  const rows = await query("SELECT expenses FROM porschik_state WHERE id = 1");
+  const rows = await queryFn("SELECT expenses FROM porschik_state WHERE id = 1");
   return { storageReady: true, orders: normalizeExpenseOrders(rows[0]?.expenses || []) };
 }
 
-async function persistCurrentExpenseOrders(orders, timestamp = new Date().toISOString()) {
+async function persistCurrentExpenseOrders(orders, timestamp = new Date().toISOString(), { queryFn = query } = {}) {
   const normalized = normalizeExpenseOrders(orders);
-  await query(
+  await queryFn(
     `INSERT INTO porschik_state (id, expenses, updated_at)
      VALUES (1, $1::jsonb, $2)
      ON CONFLICT (id) DO UPDATE SET expenses = EXCLUDED.expenses, updated_at = EXCLUDED.updated_at`,
@@ -63,15 +63,15 @@ async function persistCurrentExpenseOrders(orders, timestamp = new Date().toISOS
   return normalized;
 }
 
-async function writeExpenseOrders(orders) {
+async function writeExpenseOrders(orders, { queryFn = query } = {}) {
   if (!hasDatabase()) throw storageUnavailableError();
   const normalized = normalizeExpenseOrders(orders);
   const timestamp = new Date().toISOString();
-  await query(
+  await queryFn(
     "INSERT INTO porschik_expense_snapshots (id, created_at, orders) VALUES ($1, $2, $3::jsonb)",
     [randomUUID(), timestamp, JSON.stringify(normalized)]
   );
-  await persistCurrentExpenseOrders(normalized, timestamp);
+  await persistCurrentExpenseOrders(normalized, timestamp, { queryFn });
   return normalized;
 }
 

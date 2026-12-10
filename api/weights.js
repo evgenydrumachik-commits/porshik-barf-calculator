@@ -1,6 +1,8 @@
 const { authorizeRequest } = require("./_auth");
-const { buildFullBackupPayload } = require("./_backup");
+const { buildFullBackupPayload, restoreFullBackupPayload } = require("./_backup");
+const { LOCK_KEYS, withTransaction } = require("./_db");
 const { readExpenseOrders } = require("./_expenses");
+const { readStructuredOrders } = require("./_orders");
 const { readProfile } = require("./_profile");
 const {
   createDailyBackup,
@@ -45,18 +47,30 @@ module.exports = async function handler(request, response) {
       }
 
       if (request.query.export) {
-        const [recordData, profile, expenseData] = await Promise.all([
+        const [recordData, profile, expenseData, structuredData] = await Promise.all([
           readRecords(),
           readProfile(),
-          readExpenseOrders()
+          readExpenseOrders(),
+          readStructuredOrders()
         ]);
+        const storageReady = Boolean(
+          recordData.storageReady
+          && profile.storageReady
+          && expenseData.storageReady
+          && structuredData.storageReady
+        );
+        if (!storageReady) {
+          response.status(503).json({ error: "Хранилище недоступно, полный экспорт невозможен" });
+          return;
+        }
         const payload = buildFullBackupPayload({
           records: recordData.records,
           profile,
-          expenses: expenseData.orders
+          expenses: expenseData.orders,
+          structuredOrders: structuredData.orders
         }, {
           exportType: "manual",
-          storageReady: Boolean(recordData.storageReady && profile.storageReady && expenseData.storageReady)
+          storageReady
         });
         const filename = `porschik-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
         response.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -102,41 +116,55 @@ module.exports = async function handler(request, response) {
         return;
       }
 
+      if (action === "restoreFullBackup") {
+        const restored = await restoreFullBackupPayload(body.backup, {
+          actor: sessionEmail(session)
+        });
+        response.status(200).json({ ...restored, storageReady: true });
+        return;
+      }
+
       if (action === "restore") {
         const pathname = String(body.pathname || "");
         if (!pathname) {
           response.status(400).json({ error: "Не выбрана резервная копия" });
           return;
         }
-        const before = await readRecords();
-        const saved = await restoreRecordsFromPath(pathname, {
-          auditEvent: {
-            action: "restore",
-            actor: sessionEmail(session),
-            sourcePath: pathname,
-            beforeCount: before.records.length
-          }
-        });
+        const saved = await withTransaction(async (txQuery) => {
+          const before = await readRecords({ queryFn: txQuery });
+          return restoreRecordsFromPath(pathname, {
+            queryFn: txQuery,
+            auditEvent: {
+              action: "restore",
+              actor: sessionEmail(session),
+              sourcePath: pathname,
+              beforeCount: before.records.length
+            }
+          });
+        }, { lockKey: LOCK_KEYS.diary });
         response.status(200).json({ records: saved, storageReady: true });
         return;
       }
 
       const replaceId = String(body.replaceId || body.date || "");
-      const { records } = await readRecords();
-      const previous = records.find((item) => item.id === replaceId || item.date === body.date) || null;
-      const record = mergeIncomingRecord(previous, body);
-      const nextRecords = records.filter((item) => item.id !== record.id && item.id !== replaceId);
-      nextRecords.push(record);
-      const saved = await writeRecords(nextRecords, {
-        auditEvent: {
-          action: previous ? "update" : "create",
-          recordType: String(body.recordType || "daily_record"),
-          actor: sessionEmail(session),
-          before: previous,
-          after: record,
-          recordCount: nextRecords.length
-        }
-      });
+      const saved = await withTransaction(async (txQuery) => {
+        const { records } = await readRecords({ queryFn: txQuery });
+        const previous = records.find((item) => item.id === replaceId || item.date === body.date) || null;
+        const record = mergeIncomingRecord(previous, body);
+        const nextRecords = records.filter((item) => item.id !== record.id && item.id !== replaceId);
+        nextRecords.push(record);
+        return writeRecords(nextRecords, {
+          queryFn: txQuery,
+          auditEvent: {
+            action: previous ? "update" : "create",
+            recordType: String(body.recordType || "daily_record"),
+            actor: sessionEmail(session),
+            before: previous,
+            after: record,
+            recordCount: nextRecords.length
+          }
+        });
+      }, { lockKey: LOCK_KEYS.diary });
       response.status(200).json({ records: saved, storageReady: true });
     } catch (error) {
       response.status(error.statusCode || 400).json({ error: error.message || "Не удалось сохранить запись" });
@@ -151,18 +179,21 @@ module.exports = async function handler(request, response) {
         response.status(400).json({ error: "Не указан ID записи" });
         return;
       }
-      const { records } = await readRecords();
-      const removed = records.find((item) => item.id === id) || null;
-      const nextRecords = records.filter((item) => item.id !== id);
-      const saved = await writeRecords(nextRecords, {
-        auditEvent: {
-          action: "delete",
-          recordType: "daily_record",
-          actor: sessionEmail(session),
-          before: removed,
-          recordCount: nextRecords.length
-        }
-      });
+      const saved = await withTransaction(async (txQuery) => {
+        const { records } = await readRecords({ queryFn: txQuery });
+        const removed = records.find((item) => item.id === id) || null;
+        const nextRecords = records.filter((item) => item.id !== id);
+        return writeRecords(nextRecords, {
+          queryFn: txQuery,
+          auditEvent: {
+            action: "delete",
+            recordType: "daily_record",
+            actor: sessionEmail(session),
+            before: removed,
+            recordCount: nextRecords.length
+          }
+        });
+      }, { lockKey: LOCK_KEYS.diary });
       response.status(200).json({ records: saved, storageReady: true });
     } catch (error) {
       response.status(error.statusCode || 400).json({ error: error.message || "Не удалось удалить запись" });

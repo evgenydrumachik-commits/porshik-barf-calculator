@@ -192,28 +192,28 @@ async function listDailyBackups() {
   return listRestorePoints("backup");
 }
 
-async function readRecords() {
+async function readRecords({ queryFn = query } = {}) {
   if (!hasDatabase()) {
     return { storageReady: false, records: normalizeRecords(seedRecords) };
   }
-  const rows = await query("SELECT records FROM porschik_state WHERE id = 1");
+  const rows = await queryFn("SELECT records FROM porschik_state WHERE id = 1");
   return {
     storageReady: true,
     records: normalizeRecords(rows[0]?.records || seedRecords)
   };
 }
 
-async function putRestorePoint(records, type, date = new Date(), id = randomUUID()) {
+async function putRestorePoint(records, type, date = new Date(), id = randomUUID(), { queryFn = query } = {}) {
   const normalized = normalizeRecords(records);
-  await query(
+  await queryFn(
     "INSERT INTO porschik_backups (id, created_at, type, records) VALUES ($1, $2, $3, $4::jsonb)",
     [id, date.toISOString(), type, JSON.stringify(normalized)]
   );
   return restorePoint({ id, created_at: date.toISOString(), type });
 }
 
-async function persistRecords(records, date = new Date()) {
-  await query(
+async function persistRecords(records, date = new Date(), { queryFn = query } = {}) {
+  await queryFn(
     `INSERT INTO porschik_state (id, records, updated_at)
      VALUES (1, $1::jsonb, $2)
      ON CONFLICT (id) DO UPDATE SET records = EXCLUDED.records, updated_at = EXCLUDED.updated_at`,
@@ -221,21 +221,21 @@ async function persistRecords(records, date = new Date()) {
   );
 }
 
-async function writeRecords(records, { auditEvent = null } = {}) {
+async function writeRecords(records, { auditEvent = null, queryFn = query } = {}) {
   if (!hasDatabase()) throw storageUnavailableError();
 
   const normalized = normalizeRecords(records);
   const date = new Date();
-  await putRestorePoint(normalized, "snapshot", date);
-  const daily = await query(
+  await putRestorePoint(normalized, "snapshot", date, randomUUID(), { queryFn });
+  const daily = await queryFn(
     "SELECT id FROM porschik_backups WHERE type = 'backup' AND created_at >= $1 AND created_at < $2 LIMIT 1",
     [`${todayKey(date)}T00:00:00.000Z`, `${todayKey(new Date(date.getTime() + 86_400_000))}T00:00:00.000Z`]
   );
   if (!daily.length) {
-    await putRestorePoint(normalized, "backup", date);
+    await putRestorePoint(normalized, "backup", date, randomUUID(), { queryFn });
   }
-  await persistRecords(normalized, date);
-  if (auditEvent) await writeAuditEvent(auditEvent);
+  await persistRecords(normalized, date, { queryFn });
+  if (auditEvent) await writeAuditEvent(auditEvent, { queryFn });
   return normalized;
 }
 
@@ -275,14 +275,14 @@ function restoreId(pathname) {
   return value.slice(RESTORE_PATH_PREFIX.length);
 }
 
-async function readRecordsFromPath(pathname) {
+async function readRecordsFromPath(pathname, { queryFn = query } = {}) {
   const id = restoreId(pathname);
   if (!id) {
     const error = new Error("Недопустимый путь резервной копии");
     error.statusCode = 400;
     throw error;
   }
-  const rows = await query("SELECT records FROM porschik_backups WHERE id = $1", [id]);
+  const rows = await queryFn("SELECT records FROM porschik_backups WHERE id = $1", [id]);
   if (!Array.isArray(rows[0]?.records)) {
     const error = new Error("Не удалось прочитать выбранную резервную копию");
     error.statusCode = 400;
@@ -292,19 +292,26 @@ async function readRecordsFromPath(pathname) {
 }
 
 async function restoreRecordsFromPath(pathname, options = {}) {
-  const records = await readRecordsFromPath(pathname);
+  const queryFn = options.queryFn || query;
+  const records = await readRecordsFromPath(pathname, { queryFn });
+  try {
+    await queryFn("DELETE FROM porschik_mcp_operations WHERE operation_type = 'diary_write'", []);
+  } catch (error) {
+    if (error?.code !== "42P01") throw error;
+  }
   return writeRecords(records, {
     ...options,
+    queryFn,
     auditEvent: options.auditEvent
       ? { ...options.auditEvent, afterCount: records.length }
       : null
   });
 }
 
-async function writeAuditEvent(event) {
+async function writeAuditEvent(event, { queryFn = query } = {}) {
   if (!hasDatabase()) return null;
   const payload = { timestamp: isoStamp(), ...(event || {}) };
-  await query("INSERT INTO porschik_audit (event) VALUES ($1::jsonb)", [JSON.stringify(payload)]);
+  await queryFn("INSERT INTO porschik_audit (event) VALUES ($1::jsonb)", [JSON.stringify(payload)]);
   return "porschik_audit";
 }
 

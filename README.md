@@ -80,7 +80,7 @@ DEV_AUTH=1 node tests/dev-server.mjs
 
 Open <http://127.0.0.1:4173>. The local server treats the local test account as an administrator and stores its own persistent development state in `.local-data/dev-state.json`. That ignored file survives code updates and server restarts but is never used directly by production, which uses Neon Postgres. Set `DEV_DATA_PATH=/tmp/porschik-test.json` when a disposable isolated dataset is needed for automated checks.
 
-The downloadable full backup uses schema version 4 and contains all portable application data: diary records, the profile photo, feeding targets, dated meal-count changes, and expense orders. Authentication sessions, access-control users, audit events, and internal database restore points are intentionally excluded.
+The downloadable full backup uses schema version 5 and contains all portable application data: diary records, the profile photo, feeding targets, dated meal-count changes, legacy expenses, and structured orders. Schema version 4 backups remain readable, but they do not restore structured-order import history. Authentication sessions, access-control users, audit events, and internal database restore points are intentionally excluded.
 
 To serve the public read-only experience instead:
 
@@ -108,12 +108,25 @@ Google sign-in verifies the token issuer, audience when `GOOGLE_CLIENT_ID` is se
 
 The schema is defined in `db/schema.sql`:
 
-- `porschik_state` for the current diary, profile, and expenses
+- `porschik_state` for the current diary, profile, and legacy expenses
 - `porschik_backups` for immutable snapshots and daily restore points
 - `porschik_expense_snapshots` for expense history
+- `porschik_orders` and `porschik_order_items` for structured EUR food orders and deduplication keys
+- `porschik_mcp_operations` for idempotent MCP write operations
+- `porschik_system_flags` for persistent restore safeguards such as the v4 import reconciliation hold
 - `porschik_audit` for change events
 - `porschik_users` for additional allowed email addresses
 - `porschik_sessions` for hashed remembered-session tokens
+
+### Closed MCP endpoint and companion skill
+
+The repository exposes a stateless Streamable HTTP MCP endpoint at `/api/mcp` and OAuth 2.1 Protected Resource Metadata at `/.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/api/mcp`).
+
+- **Auth**: Closed OAuth 2.1 Bearer tokens only (`MCP_OAUTH_ISSUER`, `MCP_OAUTH_AUDIENCE`, `MCP_OAUTH_AUTHORIZATION_SERVERS`, `MCP_OAUTH_JWKS_URI` or `MCP_OAUTH_PUBLIC_KEY_PEM` or `MCP_OAUTH_INTROSPECTION_URL`, `MCP_ALLOWED_SUBJECTS`, `MCP_IMPORTER_SUBJECTS`). Browser Google cookies are never accepted.
+- **Tools**: `get_feeding_summary` (`feeding:read`), `get_expense_summary` (`expenses:read`), `read_barf_data` (`feeding:read` / `expenses:read`), `write_diary_entry` (`diary:write`), `record_expense_order` (`orders:write` or `barfexpress:import`).
+- **Auto-import**: Disabled by default (`BARFEXPRESS_AUTO_IMPORT_ENABLED=false`). When disabled, `barfexpress:import` commit requests return `needs_review` without writing.
+- **Companion skill**: [`skills/porshik-barf/SKILL.md`](skills/porshik-barf/SKILL.md) provides thin workflow guidance for agents using the MCP tools.
+- **Backups**: Full backup export uses schema v5 (including structured orders and deduplication keys, without email bodies) while remaining compatible with schema v4 backups.
 
 To initialize the schema and import local development data, run `npm run migrate:neon` with `DATABASE_URL` or `POSTGRES_URL` set. The import is idempotent for its initial restore points. Automatic snapshots, daily backups, restore, expense history, audit events, profile image upload, and remembered sessions remain available.
 
@@ -122,6 +135,15 @@ To initialize the schema and import local development data, run `npm run migrate
 ### Vercel
 
 The repository includes `vercel.json` with clean URLs enabled. Import the repository into Vercel, configure Google authentication, connect a Neon database through the Vercel Marketplace, run the migration, and deploy. The serverless functions in `api/` are discovered automatically.
+
+For reusable pre-release Neon backups and schema migrations, set `DATABASE_URL` or `POSTGRES_URL` in the deployment shell and run:
+
+```bash
+npm run db:backup
+npm run db:migrate
+```
+
+The backup is a portable schema-v5 JSON file written with mode `0600`; the migration applies additive DDL transactionally and verifies the required tables. Use `npm run db:migrate -- --dry-run` to review table and index statement counts without executing them.
 
 Before deploying, run:
 
