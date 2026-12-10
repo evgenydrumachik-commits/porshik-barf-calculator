@@ -292,9 +292,16 @@ async function readRecordsFromPath(pathname, { queryFn = query } = {}) {
 }
 
 async function restoreRecordsFromPath(pathname, options = {}) {
-  const records = await readRecordsFromPath(pathname, { queryFn: options.queryFn || query });
+  const queryFn = options.queryFn || query;
+  const records = await readRecordsFromPath(pathname, { queryFn });
+  try {
+    await queryFn("DELETE FROM porschik_mcp_operations WHERE operation_type = 'diary_write'", []);
+  } catch (error) {
+    if (error?.code !== "42P01") throw error;
+  }
   return writeRecords(records, {
     ...options,
+    queryFn,
     auditEvent: options.auditEvent
       ? { ...options.auditEvent, afterCount: records.length }
       : null

@@ -514,9 +514,18 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
       readActualState(query),
       readStructuredOrders(query)
     ]);
+    const structuredOrders = authInfo?.role === "owner"
+      ? structured.orders
+      : structured.orders.map((order) => {
+          const publicOrder = { ...order };
+          delete publicOrder.evidenceType;
+          delete publicOrder.sourceDigest;
+          delete publicOrder.operationId;
+          return publicOrder;
+        });
     allItems = [
       ...state.legacyExpenses.map(projectLegacyExpenseToUnified),
-      ...structured.orders
+      ...structuredOrders
     ]
       .filter((order) => (!from || order.orderDate >= from) && (!to || order.orderDate <= to))
       .filter((order) => (!exactId || order.id === exactId))

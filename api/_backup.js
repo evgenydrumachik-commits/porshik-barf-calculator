@@ -74,6 +74,11 @@ function parseFullBackupPayload(raw) {
     error.statusCode = 400;
     throw error;
   }
+  if (raw.storageReady === false || raw.restorable === false) {
+    const error = new Error("Неполная резервная копия не может быть восстановлена");
+    error.statusCode = 400;
+    throw error;
+  }
   const version = Number(raw.schemaVersion);
   if (version !== FULL_BACKUP_SCHEMA_VERSION && version !== FULL_BACKUP_V5_SCHEMA_VERSION) {
     const error = new Error(`Неподдерживаемая версия резервной копии: ${raw.schemaVersion}`);
@@ -103,6 +108,7 @@ async function restoreFullBackupPayload(raw, { actor = "unknown", queryFn = null
 
   const runRestore = async (txQuery) => {
     const nowIso = new Date().toISOString();
+    await txQuery("DELETE FROM porschik_mcp_operations", []);
     const savedRecords = await writeRecords(parsed.records, {
       queryFn: txQuery,
       auditEvent: {
@@ -124,6 +130,29 @@ async function restoreFullBackupPayload(raw, { actor = "unknown", queryFn = null
     );
 
     const savedExpenses = await writeExpenseOrders(parsed.expenses, { queryFn: txQuery });
+
+    if (parsed.importHistoryRestored) {
+      await txQuery(
+        "DELETE FROM porschik_system_flags WHERE key = $1",
+        ["import_reconciliation_hold"]
+      );
+    } else {
+      await txQuery(
+        `INSERT INTO porschik_system_flags (key, value, updated_at)
+         VALUES ($1, $2::jsonb, $3)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+        [
+          "import_reconciliation_hold",
+          JSON.stringify({
+            active: true,
+            reason: "v4_backup_restore",
+            restoredAt: nowIso,
+            actor
+          }),
+          nowIso
+        ]
+      );
+    }
 
     if (parsed.importHistoryRestored) {
       await txQuery("DELETE FROM porschik_order_items", []);
@@ -200,7 +229,7 @@ async function restoreFullBackupPayload(raw, { actor = "unknown", queryFn = null
   };
 
   if (queryFn) return runRestore(queryFn);
-  return withTransaction(runRestore, { lockKey: LOCK_KEYS.expenses });
+  return withTransaction(runRestore, { lockKeys: [LOCK_KEYS.diary, LOCK_KEYS.expenses] });
 }
 
 module.exports = {

@@ -67,17 +67,45 @@ async function runWithTestLock(lockKey, task) {
   }
 }
 
-async function withTransaction(callback, { lockKey = null } = {}) {
+function normalizeLockKeys(lockKey, lockKeys) {
+  const suppliedKeys = Array.isArray(lockKeys)
+    ? lockKeys
+    : (lockKeys == null ? [] : [lockKeys]);
+  const keys = [...suppliedKeys, ...(lockKey == null ? [] : [lockKey])];
+  const uniqueKeys = new Set();
+  for (const key of keys) {
+    if (key == null) continue;
+    const numericKey = Number(key);
+    if (!Number.isSafeInteger(numericKey)) {
+      throw new TypeError("Transaction advisory lock keys must be safe integers");
+    }
+    uniqueKeys.add(numericKey);
+  }
+  return [...uniqueKeys].sort((a, b) => a - b);
+}
+
+async function runWithTestLocks(lockKeys, task) {
+  if (!lockKeys.length) return runWithTestLock(null, task);
+  const acquireNext = (index) => {
+    if (index >= lockKeys.length) return task();
+    return runWithTestLock(lockKeys[index], () => acquireNext(index + 1));
+  };
+  return acquireNext(0);
+}
+
+async function withTransaction(callback, { lockKey = null, lockKeys = null } = {}) {
   if (!hasDatabase()) throw storageUnavailableError();
+  const orderedLockKeys = normalizeLockKeys(lockKey, lockKeys);
   if (transactionOverride) {
-    return transactionOverride(callback, { lockKey });
+    const runTransaction = () => transactionOverride(callback, { lockKey, lockKeys: orderedLockKeys });
+    return orderedLockKeys.length ? runWithTestLocks(orderedLockKeys, runTransaction) : runTransaction();
   }
   if (queryOverride) {
-    return runWithTestLock(lockKey, async () => {
+    return runWithTestLocks(orderedLockKeys, async () => {
       await queryOverride("BEGIN", []);
       try {
-        if (lockKey !== null && lockKey !== undefined) {
-          await queryOverride("SELECT pg_advisory_xact_lock($1)", [lockKey]);
+        for (const key of orderedLockKeys) {
+          await queryOverride("SELECT pg_advisory_xact_lock($1)", [key]);
         }
         const result = await callback((text, params = []) => queryOverride(text, params));
         await queryOverride("COMMIT", []);
@@ -97,8 +125,8 @@ async function withTransaction(callback, { lockKey = null } = {}) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    if (lockKey !== null && lockKey !== undefined) {
-      await client.query("SELECT pg_advisory_xact_lock($1)", [lockKey]);
+    for (const key of orderedLockKeys) {
+      await client.query("SELECT pg_advisory_xact_lock($1)", [key]);
     }
     const txQuery = async (text, params = []) => {
       const result = await client.query(text, params);

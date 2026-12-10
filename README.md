@@ -80,7 +80,7 @@ DEV_AUTH=1 node tests/dev-server.mjs
 
 Open <http://127.0.0.1:4173>. The local server treats the local test account as an administrator and stores its own persistent development state in `.local-data/dev-state.json`. That ignored file survives code updates and server restarts but is never used directly by production, which uses Neon Postgres. Set `DEV_DATA_PATH=/tmp/porschik-test.json` when a disposable isolated dataset is needed for automated checks.
 
-The downloadable full backup uses schema version 4 and contains all portable application data: diary records, the profile photo, feeding targets, dated meal-count changes, and expense orders. Authentication sessions, access-control users, audit events, and internal database restore points are intentionally excluded.
+The downloadable full backup uses schema version 5 and contains all portable application data: diary records, the profile photo, feeding targets, dated meal-count changes, legacy expenses, and structured orders. Schema version 4 backups remain readable, but they do not restore structured-order import history. Authentication sessions, access-control users, audit events, and internal database restore points are intentionally excluded.
 
 To serve the public read-only experience instead:
 
@@ -113,6 +113,7 @@ The schema is defined in `db/schema.sql`:
 - `porschik_expense_snapshots` for expense history
 - `porschik_orders` and `porschik_order_items` for structured EUR food orders and deduplication keys
 - `porschik_mcp_operations` for idempotent MCP write operations
+- `porschik_system_flags` for persistent restore safeguards such as the v4 import reconciliation hold
 - `porschik_audit` for change events
 - `porschik_users` for additional allowed email addresses
 - `porschik_sessions` for hashed remembered-session tokens

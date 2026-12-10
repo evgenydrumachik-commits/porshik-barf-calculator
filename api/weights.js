@@ -51,8 +51,18 @@ module.exports = async function handler(request, response) {
           readRecords(),
           readProfile(),
           readExpenseOrders(),
-          readStructuredOrders().catch(() => ({ storageReady: false, orders: [] }))
+          readStructuredOrders()
         ]);
+        const storageReady = Boolean(
+          recordData.storageReady
+          && profile.storageReady
+          && expenseData.storageReady
+          && structuredData.storageReady
+        );
+        if (!storageReady) {
+          response.status(503).json({ error: "Хранилище недоступно, полный экспорт невозможен" });
+          return;
+        }
         const payload = buildFullBackupPayload({
           records: recordData.records,
           profile,
@@ -60,7 +70,7 @@ module.exports = async function handler(request, response) {
           structuredOrders: structuredData.orders
         }, {
           exportType: "manual",
-          storageReady: Boolean(recordData.storageReady && profile.storageReady && expenseData.storageReady)
+          storageReady
         });
         const filename = `porschik-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
         response.setHeader("Content-Type", "application/json; charset=utf-8");

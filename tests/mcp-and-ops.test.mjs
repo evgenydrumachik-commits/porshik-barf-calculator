@@ -76,6 +76,7 @@ function createInMemoryDb(initial = {}) {
     orders: structuredClone(initial.orders || []),
     orderItems: structuredClone(initial.orderItems || []),
     mcpOperations: new Map(),
+    systemFlags: new Map(),
     users: [{ email: "owner@example.test" }],
     sessions: []
   };
@@ -122,6 +123,28 @@ function createInMemoryDb(initial = {}) {
     }
     if (sql.startsWith("DELETE FROM porschik_orders")) {
       state.orders = [];
+      return [];
+    }
+    if (sql.startsWith("DELETE FROM porschik_mcp_operations WHERE operation_type = 'diary_write'")) {
+      for (const [operationId, operation] of state.mcpOperations) {
+        if (operation.operation_type === "diary_write") state.mcpOperations.delete(operationId);
+      }
+      return [];
+    }
+    if (sql.startsWith("DELETE FROM porschik_mcp_operations")) {
+      state.mcpOperations.clear();
+      return [];
+    }
+    if (sql.startsWith("SELECT value FROM porschik_system_flags")) {
+      const value = state.systemFlags.get(params[0]);
+      return value === undefined ? [] : [{ value: structuredClone(value) }];
+    }
+    if (sql.startsWith("INSERT INTO porschik_system_flags")) {
+      state.systemFlags.set(params[0], JSON.parse(params[1]));
+      return [];
+    }
+    if (sql.startsWith("DELETE FROM porschik_system_flags")) {
+      state.systemFlags.delete(params[0]);
       return [];
     }
     if (sql.startsWith("INSERT INTO porschik_backups")) {
@@ -260,8 +283,10 @@ function createInMemoryDb(initial = {}) {
     }
     if (sql.startsWith("INSERT INTO porschik_mcp_operations")) {
       if (!state.mcpOperations.has(params[0])) {
+        const operationType = sql.match(/VALUES\s*\(\$1,\s*'([^']+)'/i)?.[1] || null;
         state.mcpOperations.set(params[0], {
           operation_id: params[0],
+          operation_type: operationType,
           target_key: params[1],
           request_digest: params[2],
           result: JSON.parse(params[3]),
@@ -1349,6 +1374,646 @@ test("review regressions: fail-closed MCP config, payment-only confirmation, v5 
       }, { token: ownerToken });
       assert.equal(expSnapRead.body.result.structuredContent.items.length, 1);
       assert.equal(expSnapRead.body.result.structuredContent.items[0].source, "expense_snapshot_read_only");
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("full backup export fails closed on structured-order read errors and rejects incomplete payloads", async () => {
+  const mem = createInMemoryDb();
+  const adminTokenHash = crypto.createHash("sha256").update("admin-cookie-secret").digest("hex");
+  mem.state.sessions.push({ token_hash: adminTokenHash, email: "owner@example.test" });
+
+  db.setQueryImplementationForTests(async (text, params = []) => {
+    if (/FROM porschik_orders/i.test(String(text))) {
+      throw Object.assign(new Error("synthetic structured-order read failure"), { code: "XX000" });
+    }
+    return mem.runSql(text, params);
+  });
+  try {
+    await withEnv(TEST_ENV, async () => {
+      const exportRes = createMockResponse();
+      await weightsHandler({
+        method: "GET",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        query: { export: "1" }
+      }, exportRes);
+
+      assert.ok([500, 503].includes(exportRes.statusCode));
+      assert.doesNotMatch(JSON.stringify(exportRes.body), /"schemaVersion"\s*:\s*5/);
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+
+  for (const flags of [{ storageReady: false }, { restorable: false }]) {
+    assert.throws(
+      () => backup.parseFullBackupPayload({
+        schemaVersion: 5,
+        records: [],
+        profile: {},
+        expenses: [],
+        structuredOrders: [],
+        ...flags
+      }),
+      (error) => error.statusCode === 400
+    );
+  }
+});
+
+test("full backup restore invalidates stale MCP diary operation results", async () => {
+  const mem = createInMemoryDb({
+    records: [
+      { id: "2026-07-01", date: "2026-07-01", weightKg: 7.8, meals: [], comment: "Before backup" }
+    ]
+  });
+  const adminTokenHash = crypto.createHash("sha256").update("admin-cookie-secret").digest("hex");
+  mem.state.sessions.push({ token_hash: adminTokenHash, email: "owner@example.test" });
+  db.setQueryImplementationForTests(mem.runSql);
+
+  try {
+    await withEnv(TEST_ENV, async () => {
+      const exportRes = createMockResponse();
+      await weightsHandler({
+        method: "GET",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        query: { export: "1" }
+      }, exportRes);
+      assert.equal(exportRes.statusCode, 200);
+      const savedBackup = JSON.parse(exportRes.body);
+      assert.equal(savedBackup.schemaVersion, 5);
+
+      const token = makeToken({ sub: "owner-user", scope: "diary:write" });
+      const operation = {
+        mode: "commit",
+        date: "2026-07-02",
+        expectedRevision: "none",
+        operationId: "diary-after-backup",
+        weightKg: 8.1
+      };
+      const firstWrite = await callMcp({
+        jsonrpc: "2.0",
+        id: 130,
+        method: "tools/call",
+        params: { name: "write_diary_entry", arguments: operation }
+      }, { token });
+      assert.equal(firstWrite.body.result.structuredContent.status, "created");
+      assert.equal(firstWrite.body.result.structuredContent.written, true);
+      assert.ok(mem.state.mcpOperations.has(operation.operationId));
+
+      const restoreRes = createMockResponse();
+      await weightsHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: { action: "restoreFullBackup", backup: savedBackup }
+      }, restoreRes);
+      assert.equal(restoreRes.statusCode, 200);
+      assert.equal(mem.state.mcpOperations.has(operation.operationId), false);
+      assert.equal(mem.state.records.some((record) => record.date === operation.date), false);
+
+      const retry = await callMcp({
+        jsonrpc: "2.0",
+        id: 131,
+        method: "tools/call",
+        params: { name: "write_diary_entry", arguments: operation }
+      }, { token });
+      const result = retry.body.result.structuredContent;
+      assert.equal(result.status, "created");
+      assert.equal(result.written, true);
+      assert.notEqual(result.idempotentReplay, true);
+      assert.ok(mem.state.records.some((record) => record.date === operation.date && record.weightKg === 8.1));
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("legacy diary restore clears stale MCP diary operation results", async () => {
+  const savedRecords = [
+    { id: "2026-07-01", date: "2026-07-01", weightKg: 7.8, meals: [], comment: "Restore point" }
+  ];
+  const mem = createInMemoryDb({
+    records: savedRecords,
+    backups: [{
+      id: "legacy-restore-point",
+      created_at: "2026-07-01T10:00:00.000Z",
+      type: "snapshot",
+      records: savedRecords
+    }]
+  });
+  const adminTokenHash = crypto.createHash("sha256").update("admin-cookie-secret").digest("hex");
+  mem.state.sessions.push({ token_hash: adminTokenHash, email: "owner@example.test" });
+  db.setQueryImplementationForTests(mem.runSql);
+
+  try {
+    await withEnv(TEST_ENV, async () => {
+      const token = makeToken({ sub: "owner-user", scope: "diary:write" });
+      const operation = {
+        mode: "commit",
+        date: "2026-07-02",
+        expectedRevision: "none",
+        operationId: "diary-before-legacy-restore",
+        meals: [{ slot: 1, grams: 200, skipped: false }]
+      };
+      const firstWrite = await callMcp({
+        jsonrpc: "2.0",
+        id: 132,
+        method: "tools/call",
+        params: { name: "write_diary_entry", arguments: operation }
+      }, { token });
+      assert.equal(firstWrite.body.result.structuredContent.status, "created");
+
+      const restoreRes = createMockResponse();
+      await weightsHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: { action: "restore", pathname: "db:backup:legacy-restore-point" }
+      }, restoreRes);
+      assert.equal(restoreRes.statusCode, 200);
+      assert.equal(mem.state.mcpOperations.has(operation.operationId), false);
+      assert.equal(mem.state.records.some((record) => record.date === operation.date), false);
+
+      const retry = await callMcp({
+        jsonrpc: "2.0",
+        id: 133,
+        method: "tools/call",
+        params: { name: "write_diary_entry", arguments: operation }
+      }, { token });
+      assert.equal(retry.body.result.structuredContent.status, "created");
+      assert.equal(retry.body.result.structuredContent.written, true);
+      assert.ok(mem.state.records.some((record) => record.date === operation.date));
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("full backup restore serializes with diary writes and acquires advisory locks in numeric order", async () => {
+  const restoredRecord = {
+    id: "2026-07-10",
+    date: "2026-07-10",
+    weightKg: 7.9,
+    meals: [],
+    comment: "Restored"
+  };
+  const mem = createInMemoryDb({
+    records: [{ id: "2026-07-01", date: "2026-07-01", weightKg: 7.8, meals: [], comment: "Before" }]
+  });
+  const adminTokenHash = crypto.createHash("sha256").update("admin-cookie-secret").digest("hex");
+  mem.state.sessions.push({ token_hash: adminTokenHash, email: "owner@example.test" });
+
+  const lockRequests = [];
+  let releaseRestoreWrite;
+  const restoreWriteEntered = new Promise((resolve) => {
+    releaseRestoreWrite = resolve;
+  });
+  let restoreWriteDelayed = false;
+  let restoreCommitted = false;
+  let diaryOperationReadDuringRestore = false;
+  db.setQueryImplementationForTests(async (text, params = []) => {
+    const sql = String(text).replace(/\s+/g, " ").trim();
+    if (sql.startsWith("SELECT pg_advisory_xact_lock")) {
+      lockRequests.push(Number(params[0]));
+    }
+    if (
+      sql.startsWith("SELECT request_digest, result FROM porschik_mcp_operations")
+      && params[0] === "diary-during-restore"
+      && !restoreCommitted
+    ) {
+      diaryOperationReadDuringRestore = true;
+    }
+    if (
+      sql.startsWith("INSERT INTO porschik_state (id, records, updated_at)")
+      && !restoreWriteDelayed
+      && JSON.parse(params[0]).some((record) => record.date === restoredRecord.date)
+    ) {
+      restoreWriteDelayed = true;
+      releaseRestoreWrite();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    if (sql === "COMMIT" && restoreWriteDelayed) restoreCommitted = true;
+    return mem.runSql(text, params);
+  });
+
+  try {
+    await withEnv(TEST_ENV, async () => {
+      await db.withTransaction(async () => null, {
+        lockKeys: [db.LOCK_KEYS.expenses, db.LOCK_KEYS.diary]
+      });
+      assert.deepEqual(lockRequests.splice(0), [db.LOCK_KEYS.diary, db.LOCK_KEYS.expenses]);
+
+      const savedBackup = backup.buildFullBackupPayload({
+        records: [restoredRecord],
+        profile: mem.state.profile,
+        expenses: [],
+        structuredOrders: []
+      }, { storageReady: true });
+      const restoreRes = createMockResponse();
+      const restorePromise = weightsHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: { action: "restoreFullBackup", backup: savedBackup }
+      }, restoreRes);
+
+      let timeoutId;
+      const restoreWriteStarted = await Promise.race([
+        restoreWriteEntered.then(() => true),
+        new Promise((resolve) => {
+          timeoutId = setTimeout(() => resolve(false), 1000);
+        })
+      ]);
+      clearTimeout(timeoutId);
+      assert.equal(restoreWriteStarted, true);
+      assert.deepEqual(lockRequests, [db.LOCK_KEYS.diary, db.LOCK_KEYS.expenses]);
+
+      let diaryCompleted = false;
+      const diaryWritePromise = callMcp({
+        jsonrpc: "2.0",
+        id: 134,
+        method: "tools/call",
+        params: {
+          name: "write_diary_entry",
+          arguments: {
+            mode: "commit",
+            date: "2026-07-11",
+            expectedRevision: "none",
+            operationId: "diary-during-restore",
+            meals: [{ slot: 1, grams: 205, skipped: false }]
+          }
+        }
+      }, { token: makeToken({ sub: "owner-user", scope: "diary:write" }) })
+        .then((result) => {
+          diaryCompleted = true;
+          return result;
+        });
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(diaryCompleted, false);
+      assert.equal(diaryOperationReadDuringRestore, false);
+
+      await restorePromise;
+      assert.equal(restoreRes.statusCode, 200);
+      restoreCommitted = true;
+      const diaryRes = await diaryWritePromise;
+      assert.equal(diaryRes.body.result.structuredContent.status, "created");
+      assert.equal(diaryOperationReadDuringRestore, false);
+      assert.ok(mem.state.records.some((record) => record.date === restoredRecord.date));
+      assert.ok(mem.state.records.some((record) => record.date === "2026-07-11"));
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("v4 backup restore holds BARFEXPRESS imports until a v5 restore", async () => {
+  const mem = createInMemoryDb();
+  const adminTokenHash = crypto.createHash("sha256").update("admin-cookie-secret").digest("hex");
+  mem.state.sessions.push({ token_hash: adminTokenHash, email: "owner@example.test" });
+  db.setQueryImplementationForTests(mem.runSql);
+
+  const order = {
+    mode: "commit",
+    source: "barfexpress_import",
+    merchant: "BARFEXPRESS",
+    orderNumber: "BE-2026-HOLD-1",
+    orderDate: "2026-06-10",
+    dateBasis: "order_date",
+    currency: "EUR",
+    paymentStatus: "pending",
+    items: [{ name: "Rind", quantity: 1, weightGrams: 5000, lineTotalCents: 3000 }],
+    discountCents: 0,
+    deliveryCents: 500,
+    totalCents: 3500,
+    evidenceType: "order_confirmation",
+    sourceDigest: "sha256:hold-test"
+  };
+
+  try {
+    await withEnv({ ...TEST_ENV, BARFEXPRESS_AUTO_IMPORT_ENABLED: "true" }, async () => {
+      const importerToken = makeToken({ sub: "barfexpress-importer", scope: "barfexpress:import" });
+      const v4Backup = backup.buildFullBackupPayload({
+        records: [],
+        profile: mem.state.profile,
+        expenses: []
+      });
+      const restoreV4Res = createMockResponse();
+      await weightsHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: { action: "restoreFullBackup", backup: v4Backup }
+      }, restoreV4Res);
+      assert.equal(restoreV4Res.statusCode, 200);
+      assert.equal(restoreV4Res.body.importHistoryRestored, false);
+      assert.equal(mem.state.systemFlags.get("import_reconciliation_hold").active, true);
+
+      const previewRes = await callMcp({
+        jsonrpc: "2.0",
+        id: 135,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: { ...order, mode: "preview" }
+        }
+      }, { token: importerToken });
+      assert.equal(previewRes.body.result.structuredContent.reconciliationHoldActive, true);
+
+      const heldRes = await callMcp({
+        jsonrpc: "2.0",
+        id: 136,
+        method: "tools/call",
+        params: { name: "record_expense_order", arguments: order }
+      }, { token: importerToken });
+      const heldResult = heldRes.body.result.structuredContent;
+      assert.equal(heldResult.status, "needs_review");
+      assert.equal(heldResult.reasonCode, "import_reconciliation_hold");
+      assert.equal(heldResult.message, "BARFEXPRESS import is held pending reconciliation after v4 backup restore");
+      assert.equal(heldResult.orderId, null);
+      assert.equal(heldResult.orderKey, "BARFEXPRESS::BE-2026-HOLD-1");
+      assert.equal(heldResult.written, false);
+      assert.equal(mem.state.orders.length, 0);
+      assert.ok(mem.state.audit.some((entry) => entry.event.reasonCode === "import_reconciliation_hold"));
+
+      const v5Backup = backup.buildFullBackupPayload({
+        records: [],
+        profile: mem.state.profile,
+        expenses: [],
+        structuredOrders: []
+      }, { storageReady: true });
+      const restoreV5Res = createMockResponse();
+      await weightsHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: { action: "restoreFullBackup", backup: v5Backup }
+      }, restoreV5Res);
+      assert.equal(restoreV5Res.statusCode, 200);
+      assert.equal(restoreV5Res.body.importHistoryRestored, true);
+      assert.equal(mem.state.systemFlags.has("import_reconciliation_hold"), false);
+
+      const afterV5 = await callMcp({
+        jsonrpc: "2.0",
+        id: 137,
+        method: "tools/call",
+        params: { name: "record_expense_order", arguments: order }
+      }, { token: importerToken });
+      assert.equal(afterV5.body.result.structuredContent.status, "created");
+      assert.equal(afterV5.body.result.structuredContent.written, true);
+      assert.equal(mem.state.orders.length, 1);
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("BARFEXPRESS imports treat a missing system-flags table as an inactive hold", async () => {
+  const mem = createInMemoryDb();
+  db.setQueryImplementationForTests(async (text, params = []) => {
+    if (/SELECT value FROM porschik_system_flags/i.test(String(text))) {
+      throw Object.assign(new Error("relation porschik_system_flags does not exist"), { code: "42P01" });
+    }
+    return mem.runSql(text, params);
+  });
+
+  try {
+    await withEnv({ ...TEST_ENV, BARFEXPRESS_AUTO_IMPORT_ENABLED: "true" }, async () => {
+      const importerToken = makeToken({ sub: "barfexpress-importer", scope: "barfexpress:import" });
+      const response = await callMcp({
+        jsonrpc: "2.0",
+        id: 143,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: {
+            mode: "commit",
+            source: "barfexpress_import",
+            merchant: "BARFEXPRESS",
+            orderNumber: "BE-2026-NO-FLAGS",
+            orderDate: "2026-06-10",
+            dateBasis: "order_date",
+            currency: "EUR",
+            paymentStatus: "pending",
+            items: [{ name: "Rind", quantity: 1, weightGrams: 5000, lineTotalCents: 3000 }],
+            discountCents: 0,
+            deliveryCents: 500,
+            totalCents: 3500,
+            evidenceType: "order_confirmation",
+            sourceDigest: "sha256:no-system-flags"
+          }
+        }
+      }, { token: importerToken });
+
+      assert.equal(response.body.result.structuredContent.status, "created");
+      assert.equal(mem.state.orders.length, 1);
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("legacy order conflicts span long date gaps while distinct explicit numbers stay separate", async () => {
+  const mem = createInMemoryDb({
+    expenses: [{
+      id: "numbered-legacy",
+      date: "2026-01-01",
+      type: "Мясо",
+      description: "BARFEXPRESS #BE-2026-0002",
+      kilograms: 5,
+      pricePerKg: 6,
+      deliveryCost: 5,
+      totalCost: 35
+    }]
+  });
+  const adminTokenHash = crypto.createHash("sha256").update("admin-cookie-secret").digest("hex");
+  mem.state.sessions.push({ token_hash: adminTokenHash, email: "owner@example.test" });
+  db.setQueryImplementationForTests(mem.runSql);
+
+  const makeImportOrder = (orderNumber, orderDate) => ({
+    mode: "commit",
+    source: "barfexpress_import",
+    merchant: "BARFEXPRESS",
+    orderNumber,
+    orderDate,
+    dateBasis: "order_date",
+    currency: "EUR",
+    paymentStatus: "pending",
+    items: [{ name: "Rind", quantity: 1, weightGrams: 5000, lineTotalCents: 3000 }],
+    discountCents: 0,
+    deliveryCents: 500,
+    totalCents: 3500,
+    evidenceType: "order_confirmation",
+    sourceDigest: `sha256:${orderNumber}`
+  });
+
+  try {
+    await withEnv({ ...TEST_ENV, BARFEXPRESS_AUTO_IMPORT_ENABLED: "true" }, async () => {
+      const importerToken = makeToken({ sub: "barfexpress-importer", scope: "barfexpress:import" });
+
+      const firstOrder = await callMcp({
+        jsonrpc: "2.0",
+        id: 138,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: makeImportOrder("BE-2026-0001", "2026-01-11")
+        }
+      }, { token: importerToken });
+      assert.equal(firstOrder.body.result.structuredContent.status, "created");
+
+      const secondOrder = await callMcp({
+        jsonrpc: "2.0",
+        id: 139,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: makeImportOrder("BE-2026-0003", "2026-01-11")
+        }
+      }, { token: importerToken });
+      assert.equal(secondOrder.body.result.structuredContent.status, "created");
+      assert.equal(mem.state.orders.length, 2);
+      assert.deepEqual(
+        mem.state.orders.map((order) => order.order_number).sort(),
+        ["BE-2026-0001", "BE-2026-0003"]
+      );
+
+      mem.state.expenses.push({
+        id: "ambiguous-legacy",
+        date: "2026-01-01",
+        type: "Мясо",
+        description: "BARFEXPRESS",
+        kilograms: 5,
+        pricePerKg: 6,
+        deliveryCost: 5,
+        totalCost: 35
+      });
+      const ambiguousImport = await callMcp({
+        jsonrpc: "2.0",
+        id: 140,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: makeImportOrder("BE-2026-0004", "2026-01-11")
+        }
+      }, { token: importerToken });
+      const ambiguousResult = ambiguousImport.body.result.structuredContent;
+      assert.equal(ambiguousResult.status, "needs_review");
+      assert.equal(ambiguousResult.reasonCode, "manual_order_conflict");
+      assert.equal(ambiguousResult.written, false);
+
+      const manualConflictRes = createMockResponse();
+      await expensesHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: {
+          date: "2026-01-21",
+          type: "Мясо",
+          description: "BARFEXPRESS",
+          kilograms: 5,
+          pricePerKg: 6,
+          deliveryCost: 5
+        }
+      }, manualConflictRes);
+      assert.equal(manualConflictRes.statusCode, 409);
+
+      const distinctManualRes = createMockResponse();
+      await expensesHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: {
+          date: "2026-01-21",
+          type: "Мясо",
+          description: "BARFEXPRESS #BE-2026-0009",
+          kilograms: 5,
+          pricePerKg: 6,
+          deliveryCost: 5
+        }
+      }, distinctManualRes);
+      assert.equal(distinctManualRes.statusCode, 200);
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("read_barf_data redacts import identifiers from non-owner expense readers", async () => {
+  const mem = createInMemoryDb({
+    orders: [{
+      id: "private-import-order",
+      source: "barfexpress_import",
+      merchant: "BARFEXPRESS",
+      merchant_normalized: "BARFEXPRESS",
+      order_number: "BE-2026-9001",
+      order_number_normalized: "BE-2026-9001",
+      order_key: "BARFEXPRESS::BE-2026-9001",
+      order_date: "2026-06-10",
+      date_basis: "order_date",
+      currency: "EUR",
+      payment_status: "pending",
+      subtotal_cents: 3000,
+      discount_cents: 0,
+      delivery_cents: 500,
+      total_cents: 3500,
+      total_weight_grams: 5000,
+      category: "BARF",
+      description: "",
+      evidence_type: "order_confirmation",
+      source_digest: "sha256:owner-only",
+      operation_id: "private-operation-id",
+      revision: 1,
+      created_at: "2026-06-10T12:00:00.000Z",
+      updated_at: "2026-06-10T12:00:00.000Z"
+    }],
+    orderItems: [{
+      id: "private-import-item",
+      order_id: "private-import-order",
+      line_index: 0,
+      name: "Rind",
+      quantity: 1,
+      weight_grams: 5000,
+      line_total_cents: 3000
+    }]
+  });
+  db.setQueryImplementationForTests(mem.runSql);
+
+  try {
+    await withEnv({
+      ...TEST_ENV,
+      MCP_OWNER_SUBJECTS: "owner-user",
+      MCP_ALLOWED_SUBJECTS: "reader-user"
+    }, async () => {
+      const readData = async (token, id) => {
+        const response = await callMcp({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: {
+            name: "read_barf_data",
+            arguments: { dataset: "expense_orders" }
+          }
+        }, { token });
+        assert.equal(response.statusCode, 200);
+        return response.body.result.structuredContent.items[0];
+      };
+
+      const readerOrder = await readData(
+        makeToken({ sub: "reader-user", scope: "expenses:read" }),
+        141
+      );
+      assert.equal(readerOrder.orderNumber, "BE-2026-9001");
+      assert.equal(readerOrder.merchant, "BARFEXPRESS");
+      assert.equal(readerOrder.orderDate, "2026-06-10");
+      assert.equal(readerOrder.paymentStatus, "pending");
+      assert.equal(readerOrder.items[0].name, "Rind");
+      assert.equal("evidenceType" in readerOrder, false);
+      assert.equal("sourceDigest" in readerOrder, false);
+      assert.equal("operationId" in readerOrder, false);
+
+      const ownerOrder = await readData(
+        makeToken({ sub: "owner-user", scope: "expenses:read" }),
+        142
+      );
+      assert.equal(ownerOrder.evidenceType, "order_confirmation");
+      assert.equal(ownerOrder.sourceDigest, "sha256:owner-only");
+      assert.equal(ownerOrder.operationId, "private-operation-id");
     });
   } finally {
     db.setQueryImplementationForTests(null);

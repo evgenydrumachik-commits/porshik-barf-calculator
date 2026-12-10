@@ -555,13 +555,29 @@ function projectStructuredOrderToUiRow(order) {
   };
 }
 
+function explicitOrderNumbers(description) {
+  const matches = String(description || "").toUpperCase().match(/#?\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b/g) || [];
+  return [...new Set(matches.map(normalizeOrderNumber).filter((orderNumber) => /\d/.test(orderNumber)))];
+}
+
 function findLegacyManualConflict(normalized, legacyOrders) {
   for (const legacy of legacyOrders) {
     const legacyDesc = String(legacy.description || "").toUpperCase();
-    if (normalized.orderNumberNormalized && legacyDesc.includes(normalized.orderNumberNormalized)) {
-      return { legacy, reason: "order_number_in_legacy_description" };
+    const legacyOrderNumbers = explicitOrderNumbers(legacyDesc);
+    const incomingOrderNumber = normalized.orderNumberNormalized;
+    if (incomingOrderNumber) {
+      if (
+        legacyOrderNumbers.includes(incomingOrderNumber)
+        || (!legacyOrderNumbers.length && legacyDesc.includes(incomingOrderNumber))
+      ) {
+        return { legacy, reason: "order_number_in_legacy_description" };
+      }
+      if (legacyOrderNumbers.some((orderNumber) => orderNumber !== incomingOrderNumber)) {
+        continue;
+      }
     }
     const dayDiff = daysDifference(normalized.orderDate, legacy.date);
+    if (!Number.isFinite(dayDiff)) continue;
     const legacyTotalCents = Math.round(Number(legacy.totalCost || 0) * 100);
     const legacyWeightGrams = Math.round(Number(legacy.kilograms || 0) * 1000);
     const sameAmount = Math.abs(legacyTotalCents - normalized.totalCents) <= 1;
@@ -569,8 +585,11 @@ function findLegacyManualConflict(normalized, legacyOrders) {
       && Math.abs(legacyWeightGrams - normalized.totalWeightGrams) <= 50;
     const sameMerchantHint = legacyDesc.includes(normalized.merchantNormalized)
       || (normalized.merchantNormalized === "BARFEXPRESS" && legacyDesc.includes("BARF"));
-    if (dayDiff <= 3 && sameAmount && (sameWeight || sameMerchantHint)) {
-      return { legacy, reason: "similar_legacy_manual_order" };
+    if (sameAmount && (sameWeight || sameMerchantHint)) {
+      return {
+        legacy,
+        reason: dayDiff > 3 ? "ambiguous_legacy_manual_match" : "similar_legacy_manual_order"
+      };
     }
   }
   return null;
@@ -595,24 +614,59 @@ async function readAllOrdersForDeduplication(queryFn) {
   return { legacyOrders, structuredOrders: structured.orders };
 }
 
+async function readImportReconciliationHold(queryFn) {
+  try {
+    const rows = await queryFn(
+      "SELECT value FROM porschik_system_flags WHERE key = $1",
+      ["import_reconciliation_hold"]
+    );
+    let value = rows[0]?.value;
+    if (typeof value === "string") {
+      try {
+        value = JSON.parse(value);
+      } catch {
+        return false;
+      }
+    }
+    return value?.active === true;
+  } catch (error) {
+    if (error?.code === "42P01") return false;
+    throw error;
+  }
+}
+
 function findStructuredConflictForLegacy(legacyOrder, structuredOrders) {
   const legacyDesc = String(legacyOrder?.description || "").toUpperCase();
+  const legacyOrderNumbers = explicitOrderNumbers(legacyDesc);
   const legacyDate = String(legacyOrder?.date || "").slice(0, 10);
   const legacyTotalCents = Math.round(Number(legacyOrder?.totalCost || 0) * 100);
   const legacyWeightGrams = Math.round(Number(legacyOrder?.kilograms || 0) * 1000);
 
   for (const order of Array.isArray(structuredOrders) ? structuredOrders : []) {
-    if (order.orderNumberNormalized && legacyDesc.includes(order.orderNumberNormalized)) {
-      return { order, reason: "order_number_matches_structured_order" };
+    const structuredOrderNumber = order.orderNumberNormalized || normalizeOrderNumber(order.orderNumber);
+    if (structuredOrderNumber) {
+      if (
+        legacyOrderNumbers.includes(structuredOrderNumber)
+        || (!legacyOrderNumbers.length && legacyDesc.includes(structuredOrderNumber))
+      ) {
+        return { order, reason: "order_number_matches_structured_order" };
+      }
+      if (legacyOrderNumbers.some((orderNumber) => orderNumber !== structuredOrderNumber)) {
+        continue;
+      }
     }
     const dayDiff = daysDifference(order.orderDate, legacyDate);
+    if (!Number.isFinite(dayDiff)) continue;
     const sameAmount = Math.abs(Number(order.totalCents || 0) - legacyTotalCents) <= 1;
     const sameWeight = order.totalWeightGrams != null
       && Math.abs(legacyWeightGrams - order.totalWeightGrams) <= 50;
     const sameMerchantHint = legacyDesc.includes(order.merchantNormalized)
       || (order.merchantNormalized === "BARFEXPRESS" && legacyDesc.includes("BARF"));
-    if (dayDiff <= 3 && sameAmount && (sameWeight || sameMerchantHint)) {
-      return { order, reason: "similar_structured_order_exists" };
+    if (sameAmount && (sameWeight || sameMerchantHint)) {
+      return {
+        order,
+        reason: dayDiff > 3 ? "ambiguous_legacy_manual_match" : "similar_structured_order_exists"
+      };
     }
   }
   return null;
@@ -688,6 +742,11 @@ function evaluateDeduplication(normalized, { legacyOrders, structuredOrders }) {
   const similarWithoutDistinctNumbers = structuredOrders.find((order) => {
     // Two orders with distinct explicit order numbers are separate orders even with the same price.
     if (normalized.orderKey && order.orderKey && normalized.orderKey !== order.orderKey) {
+      return false;
+    }
+    const incomingOrderNumber = normalized.orderNumberNormalized || normalizeOrderNumber(normalized.orderNumber);
+    const existingOrderNumber = order.orderNumberNormalized || normalizeOrderNumber(order.orderNumber);
+    if (incomingOrderNumber && existingOrderNumber && incomingOrderNumber !== existingOrderNumber) {
       return false;
     }
     if (order.merchantNormalized !== normalized.merchantNormalized) {
@@ -782,12 +841,18 @@ async function recordStructuredOrder(input, { authInfo, autoImportEnabled = isAu
   const { mode, normalized } = validation;
 
   if (mode === "preview") {
-    const history = await readAllOrdersForDeduplication(query);
+    const [history, reconciliationHoldActive] = await Promise.all([
+      readAllOrdersForDeduplication(query),
+      effectiveSource === "barfexpress_import"
+        ? readImportReconciliationHold(query)
+        : Promise.resolve(false)
+    ]);
     const decision = evaluateDeduplication(normalized, history);
     return {
       mode: "preview",
       source: effectiveSource,
       autoImportEnabled: Boolean(autoImportEnabled),
+      ...(effectiveSource === "barfexpress_import" ? { reconciliationHoldActive } : {}),
       status: decision.action === "create"
         ? "preview"
         : (decision.action === "update_payment_status" ? "preview_update_payment_status" : decision.action),
@@ -799,20 +864,6 @@ async function recordStructuredOrder(input, { authInfo, autoImportEnabled = isAu
       totalCents: normalized.totalCents,
       totalWeightGrams: normalized.totalWeightGrams,
       itemCount: normalized.items.length,
-      written: false
-    };
-  }
-
-  if (effectiveSource === "barfexpress_import" && !autoImportEnabled) {
-    return {
-      mode: "commit",
-      source: effectiveSource,
-      status: "needs_review",
-      reasonCode: "auto_import_disabled",
-      message: "Automatic BARFEXPRESS import is disabled by default",
-      autoImportEnabled: false,
-      orderId: null,
-      orderKey: normalized.orderKey,
       written: false
     };
   }
@@ -829,6 +880,51 @@ async function recordStructuredOrder(input, { authInfo, autoImportEnabled = isAu
   }));
 
   return withTransaction(async (txQuery) => {
+    const nowIso = new Date().toISOString();
+    if (
+      effectiveSource === "barfexpress_import"
+      && await readImportReconciliationHold(txQuery)
+    ) {
+      const outcome = {
+        mode: "commit",
+        source: effectiveSource,
+        status: "needs_review",
+        reasonCode: "import_reconciliation_hold",
+        message: "BARFEXPRESS import is held pending reconciliation after v4 backup restore",
+        orderId: null,
+        orderKey: normalized.orderKey,
+        written: false
+      };
+      await txQuery(
+        "INSERT INTO porschik_audit (event) VALUES ($1::jsonb)",
+        [JSON.stringify({
+          timestamp: nowIso,
+          action: "order_record_needs_review",
+          source: effectiveSource,
+          actor: authInfo?.subject || "unknown",
+          orderId: null,
+          orderKey: normalized.orderKey,
+          sourceDigest: normalized.sourceDigest,
+          reasonCode: "import_reconciliation_hold"
+        })]
+      );
+      return outcome;
+    }
+
+    if (effectiveSource === "barfexpress_import" && !autoImportEnabled) {
+      return {
+        mode: "commit",
+        source: effectiveSource,
+        status: "needs_review",
+        reasonCode: "auto_import_disabled",
+        message: "Automatic BARFEXPRESS import is disabled by default",
+        autoImportEnabled: false,
+        orderId: null,
+        orderKey: normalized.orderKey,
+        written: false
+      };
+    }
+
     if (normalized.operationId) {
       const existingOp = await txQuery(
         "SELECT request_digest, result FROM porschik_mcp_operations WHERE operation_id = $1",
@@ -854,7 +950,6 @@ async function recordStructuredOrder(input, { authInfo, autoImportEnabled = isAu
 
     const history = await readAllOrdersForDeduplication(txQuery);
     const decision = evaluateDeduplication(normalized, history);
-    const nowIso = new Date().toISOString();
 
     let outcome;
     if (decision.action === "unchanged") {
