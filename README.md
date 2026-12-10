@@ -136,6 +136,15 @@ To initialize the schema and import local development data, run `npm run migrate
 
 The repository includes `vercel.json` with clean URLs enabled. Import the repository into Vercel, configure Google authentication, connect a Neon database through the Vercel Marketplace, run the migration, and deploy. The serverless functions in `api/` are discovered automatically.
 
+For reusable pre-release Neon backups and schema migrations, set `DATABASE_URL` or `POSTGRES_URL` in the deployment shell and run:
+
+```bash
+npm run db:backup
+npm run db:migrate
+```
+
+The backup is a portable schema-v5 JSON file written with mode `0600`; the migration applies additive DDL transactionally and verifies the required tables. Use `npm run db:migrate -- --dry-run` to review table and index statement counts without executing them.
+
 Before deploying, run:
 
 ```bash

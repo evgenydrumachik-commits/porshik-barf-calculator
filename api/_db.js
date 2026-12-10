@@ -41,6 +41,20 @@ async function getPool() {
   return poolPromise;
 }
 
+async function closePool() {
+  const activePoolPromise = poolPromise;
+  if (!activePoolPromise) return;
+
+  try {
+    const pool = await activePoolPromise;
+    await pool.end();
+  } finally {
+    if (poolPromise === activePoolPromise) {
+      poolPromise = null;
+    }
+  }
+}
+
 async function query(text, params = []) {
   if (queryOverride) return queryOverride(text, params);
   const sql = await getSqlClient();
@@ -155,6 +169,10 @@ function setTransactionImplementationForTests(implementation) {
   transactionOverride = implementation;
 }
 
+function setPoolImplementationForTests(implementation) {
+  poolPromise = implementation == null ? null : Promise.resolve(implementation);
+}
+
 function resetDatabaseForTests() {
   queryOverride = null;
   transactionOverride = null;
@@ -168,7 +186,9 @@ module.exports = {
   databaseUrl,
   hasDatabase,
   query,
+  closePool,
   resetDatabaseForTests,
+  setPoolImplementationForTests,
   setQueryImplementationForTests,
   setTransactionImplementationForTests,
   storageUnavailableError,
