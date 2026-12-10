@@ -222,6 +222,31 @@ async function introspectToken(token) {
   return body;
 }
 
+function checkMcpAuthConfiguration(request) {
+  if (customVerifierForTests) return { ok: true };
+  const issuer = String(process.env.MCP_OAUTH_ISSUER || "").trim();
+  const hasVerifier = Boolean(
+    process.env.MCP_OAUTH_JWKS_URI
+    || process.env.MCP_OAUTH_PUBLIC_KEY_PEM
+    || process.env.MCP_OAUTH_INTROSPECTION_URL
+    || process.env.MCP_OAUTH_HS256_SECRET
+  );
+  const hasAllowlist = splitCsv(process.env.MCP_OWNER_SUBJECTS).length > 0
+    || splitCsv(process.env.MCP_ALLOWED_SUBJECTS).length > 0
+    || splitCsv(process.env.MCP_IMPORTER_SUBJECTS).length > 0;
+  const expectedResource = getExpectedResourceUrl(request);
+
+  if (!issuer || !hasVerifier || !hasAllowlist || !expectedResource) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: "service_unavailable",
+      errorDescription: "MCP OAuth configuration is incomplete"
+    };
+  }
+  return { ok: true };
+}
+
 function validateClaimsAndBuildAuthInfo(claims, request) {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const exp = Number(claims?.exp);
@@ -236,18 +261,14 @@ function validateClaimsAndBuildAuthInfo(claims, request) {
   }
 
   const expectedIssuer = String(process.env.MCP_OAUTH_ISSUER || "").trim();
-  if (expectedIssuer && String(claims?.iss || "").trim() !== expectedIssuer) {
-    throw new Error("Invalid token issuer");
+  if (!expectedIssuer || String(claims?.iss || "").trim() !== expectedIssuer) {
+    throw new Error("Invalid or unconfigured token issuer");
   }
 
   const expectedResource = getExpectedResourceUrl(request);
   const audiences = extractAudiences(claims);
-  if (expectedResource) {
-    if (!audiences.includes(expectedResource)) {
-      throw new Error("Token audience does not match MCP resource");
-    }
-  } else if (!audiences.length) {
-    throw new Error("Token missing audience");
+  if (!expectedResource || !audiences.includes(expectedResource)) {
+    throw new Error("Token audience does not match MCP resource");
   }
 
   const subject = String(claims?.sub || "").trim();
@@ -266,24 +287,29 @@ function validateClaimsAndBuildAuthInfo(claims, request) {
   const isAllowed = allowedSubjects.length ? identifiers.some((id) => allowedSubjects.includes(id)) : false;
 
   const hasAllowlist = ownerSubjects.length > 0 || importerSubjects.length > 0 || allowedSubjects.length > 0;
-  if (hasAllowlist && !isOwner && !isImporter && !isAllowed) {
+  if (!hasAllowlist || (!isOwner && !isImporter && !isAllowed)) {
     throw new Error("Caller identity is not allowed");
   }
 
   const scopes = extractScopes(claims);
-  if (isImporter && !isOwner && !isAllowed) {
+  if (isImporter) {
     const disallowed = scopes.filter((scope) => scope !== "barfexpress:import");
-    if (disallowed.length > 0) {
+    if (disallowed.length > 0 || !scopes.includes("barfexpress:import")) {
       const error = new Error("Importer identity is restricted exclusively to barfexpress:import scope");
       error.statusCode = 403;
       error.oauthError = "insufficient_scope";
       throw error;
     }
+  } else if (scopes.includes("barfexpress:import")) {
+    const error = new Error("Scope barfexpress:import is restricted exclusively to importer identities");
+    error.statusCode = 403;
+    error.oauthError = "insufficient_scope";
+    throw error;
   }
 
-  const role = isOwner
-    ? "owner"
-    : (isImporter && !isAllowed ? "barfexpress_importer" : (scopes.length === 1 && scopes[0] === "barfexpress:import" ? "barfexpress_importer" : "authorized"));
+  const role = isImporter
+    ? "barfexpress_importer"
+    : (isOwner ? "owner" : "authorized");
 
   return {
     subject: subject || email,
@@ -298,6 +324,16 @@ function validateClaimsAndBuildAuthInfo(claims, request) {
 
 async function authenticateMcpRequest(request) {
   const resourceMetadataUrl = getProtectedResourceMetadataUrl(request);
+  const configCheck = checkMcpAuthConfiguration(request);
+  if (!configCheck.ok) {
+    return {
+      ok: false,
+      statusCode: configCheck.statusCode,
+      error: configCheck.error,
+      errorDescription: configCheck.errorDescription,
+      wwwAuthenticate: ""
+    };
+  }
   const authHeader = String(request?.headers?.authorization || request?.headers?.Authorization || "").trim();
   const match = /^Bearer\s+(\S+)$/i.exec(authHeader);
   if (!match) {

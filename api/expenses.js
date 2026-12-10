@@ -1,7 +1,7 @@
 const { authorizeRequest } = require("./_auth");
 const { LOCK_KEYS, withTransaction } = require("./_db");
 const { normalizeExpenseOrder, readExpenseOrders, writeExpenseOrders } = require("./_expenses");
-const { projectStructuredOrderToUiRow, readStructuredOrders } = require("./_orders");
+const { findStructuredConflictForLegacy, projectStructuredOrderToUiRow, readStructuredOrders } = require("./_orders");
 
 async function readStructuredOrdersSafe(queryFn) {
   try {
@@ -57,6 +57,12 @@ module.exports = async function handler(request, response) {
         const structured = await readStructuredOrdersSafe(txQuery);
         if (structured.orders.some((item) => item.id === replaceId)) {
           const error = new Error("Импортированный или структурированный заказ нельзя перезаписать через ручную форму");
+          error.statusCode = 409;
+          throw error;
+        }
+        const structuredConflict = findStructuredConflictForLegacy(order, structured.orders);
+        if (structuredConflict) {
+          const error = new Error("Похожий заказ уже есть в импортированной или структурированной истории");
           error.statusCode = 409;
           throw error;
         }

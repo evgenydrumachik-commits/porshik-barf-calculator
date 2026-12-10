@@ -1,5 +1,5 @@
 const { authorizeRequest } = require("./_auth");
-const { buildFullBackupPayload } = require("./_backup");
+const { buildFullBackupPayload, restoreFullBackupPayload } = require("./_backup");
 const { LOCK_KEYS, withTransaction } = require("./_db");
 const { readExpenseOrders } = require("./_expenses");
 const { readStructuredOrders } = require("./_orders");
@@ -103,6 +103,14 @@ module.exports = async function handler(request, response) {
           }
         });
         response.status(200).json({ backup, storageReady: true });
+        return;
+      }
+
+      if (action === "restoreFullBackup") {
+        const restored = await restoreFullBackupPayload(body.backup, {
+          actor: sessionEmail(session)
+        });
+        response.status(200).json({ ...restored, storageReady: true });
         return;
       }
 

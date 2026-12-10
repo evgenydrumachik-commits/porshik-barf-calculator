@@ -139,7 +139,6 @@ const MCP_TOOLS = Object.freeze([
         paymentStatus: { type: "string", enum: ["paid", "unpaid", "pending", "unknown"] },
         items: {
           type: "array",
-          minItems: 1,
           items: {
             type: "object",
             additionalProperties: false,
@@ -247,7 +246,9 @@ module.exports = async function handler(request, response) {
 
   const auth = await authenticateMcpRequest(request);
   if (!auth.ok) {
-    response.setHeader("WWW-Authenticate", auth.wwwAuthenticate);
+    if (auth.wwwAuthenticate) {
+      response.setHeader("WWW-Authenticate", auth.wwwAuthenticate);
+    }
     response.status(auth.statusCode).json({
       error: auth.error,
       error_description: auth.errorDescription

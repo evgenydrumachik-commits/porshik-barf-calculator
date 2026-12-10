@@ -108,8 +108,20 @@ function createInMemoryDb(initial = {}) {
       state.records = JSON.parse(params[0]);
       return [];
     }
+    if (sql.startsWith("INSERT INTO porschik_state (id, profile, updated_at)")) {
+      state.profile = JSON.parse(params[0]);
+      return [];
+    }
     if (sql.startsWith("INSERT INTO porschik_state (id, expenses, updated_at)")) {
       state.expenses = JSON.parse(params[0]);
+      return [];
+    }
+    if (sql.startsWith("DELETE FROM porschik_order_items")) {
+      state.orderItems = [];
+      return [];
+    }
+    if (sql.startsWith("DELETE FROM porschik_orders")) {
+      state.orders = [];
       return [];
     }
     if (sql.startsWith("INSERT INTO porschik_backups")) {
@@ -164,9 +176,23 @@ function createInMemoryDb(initial = {}) {
       });
       return [];
     }
+    if (sql.startsWith("SELECT id, created_at, orders FROM porschik_expense_snapshots WHERE id = $1")) {
+      const found = state.expenseSnapshots.find((s) => s.id === params[0]);
+      return found ? [structuredClone(found)] : [];
+    }
+    if (sql.startsWith("SELECT id, created_at, orders FROM porschik_expense_snapshots ORDER BY")) {
+      return structuredClone(state.expenseSnapshots).sort((a, b) => b.created_at.localeCompare(a.created_at));
+    }
     if (sql.startsWith("INSERT INTO porschik_audit")) {
-      state.audit.push(JSON.parse(params[0]));
+      state.audit.push({
+        id: String(state.audit.length + 1),
+        created_at: new Date().toISOString(),
+        event: JSON.parse(params[0])
+      });
       return [];
+    }
+    if (sql.startsWith("SELECT id, created_at, event FROM porschik_audit ORDER BY")) {
+      return structuredClone(state.audit).sort((a, b) => b.created_at.localeCompare(a.created_at));
     }
     if (sql.startsWith("SELECT id, source, merchant")) {
       return structuredClone(state.orders).sort(
@@ -872,7 +898,7 @@ test("order recording enforces auto-import off by default, full-history dedup, c
             orderDate: "2026-03-10",
             dateBasis: "order_date",
             currency: "EUR",
-            paymentStatus: "paid",
+            paymentStatus: "pending",
             items: [{ name: "Rind", quantity: 1, weightGrams: 10000, lineTotalCents: 5000 }],
             discountCents: 0,
             deliveryCents: 500,
@@ -1028,6 +1054,301 @@ test("order recording enforces auto-import off by default, full-history dedup, c
       const p2 = page2.body.result.structuredContent;
       assert.equal(p2.items.length, 2);
       assert.equal(p2.nextCursor, null);
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("review regressions: fail-closed MCP config, payment-only confirmation, v5 restore roundtrip, history pagination & expense snapshots, bidirectional dedup", async () => {
+  // 1. Fail-closed on incomplete MCP config & strict importer scope isolation
+  await withEnv({ ...TEST_ENV, MCP_OAUTH_ISSUER: undefined }, async () => {
+    const res = await callMcp({ jsonrpc: "2.0", id: 100, method: "tools/list" }, { token: makeToken() });
+    assert.equal(res.statusCode, 503);
+  });
+  await withEnv({ ...TEST_ENV, MCP_ALLOWED_SUBJECTS: undefined, MCP_IMPORTER_SUBJECTS: undefined, MCP_OWNER_SUBJECTS: undefined }, async () => {
+    const res = await callMcp({ jsonrpc: "2.0", id: 101, method: "tools/list" }, { token: makeToken() });
+    assert.equal(res.statusCode, 503);
+  });
+  await withEnv(TEST_ENV, async () => {
+    // Non-importer subject carrying barfexpress:import -> 403
+    const nonImporterWithImport = await callMcp(
+      { jsonrpc: "2.0", id: 102, method: "tools/list" },
+      { token: makeToken({ sub: "owner-user", scope: "feeding:read barfexpress:import" }) }
+    );
+    assert.equal(nonImporterWithImport.statusCode, 403);
+  });
+
+  // 2, 3, 4, 5 with isolated in-memory DB
+  const oldBackups = Array.from({ length: 505 }, (_, i) => ({
+    id: `snap-${String(i).padStart(4, "0")}`,
+    created_at: new Date(Date.UTC(2025, 0, 1) + i * 3600_000).toISOString(),
+    type: "snapshot",
+    records: []
+  }));
+  const mem = createInMemoryDb({
+    records: [{ id: "2026-07-01", date: "2026-07-01", weightKg: 7.2, meals: [{ slot: 1, grams: 180, skipped: false }], comment: "" }],
+    backups: oldBackups
+  });
+  mem.state.expenseSnapshots.push({
+    id: "exp-snap-1",
+    created_at: "2026-06-01T12:00:00.000Z",
+    orders: [{ id: "old-exp-1", date: "2026-05-15", type: "Мясо", description: "Snapshot order", kilograms: 4, pricePerKg: 5, deliveryCost: 0, totalCost: 20 }]
+  });
+  const adminTokenHash = crypto.createHash("sha256").update("admin-cookie-secret").digest("hex");
+  mem.state.sessions.push({ token_hash: adminTokenHash, email: "owner@example.test" });
+
+  db.setQueryImplementationForTests(mem.runSql);
+  try {
+    await withEnv({ ...TEST_ENV, BARFEXPRESS_AUTO_IMPORT_ENABLED: "true" }, async () => {
+      const importerToken = makeToken({ sub: "barfexpress-importer", scope: "barfexpress:import" });
+      const ownerToken = makeToken({ sub: "owner-user", scope: "feeding:read expenses:read orders:write" });
+
+      // 2a. order_confirmation with paymentStatus: "paid" MUST be rejected as unconfirmed_payment
+      const unconfirmedPaid = await callMcp({
+        jsonrpc: "2.0",
+        id: 110,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: {
+            mode: "commit",
+            source: "barfexpress_import",
+            merchant: "BARFEXPRESS",
+            orderNumber: "BE-2026-1001",
+            orderDate: "2026-06-10",
+            dateBasis: "order_date",
+            currency: "EUR",
+            paymentStatus: "paid",
+            items: [{ name: "Rind", quantity: 1, weightGrams: 5000, lineTotalCents: 3000 }],
+            discountCents: 0,
+            deliveryCents: 500,
+            totalCents: 3500,
+            evidenceType: "order_confirmation",
+            sourceDigest: "sha256:unconfirmed-paid"
+          }
+        }
+      }, { token: importerToken });
+      assert.equal(unconfirmedPaid.body.result.structuredContent.status, "needs_review");
+      assert.equal(unconfirmedPaid.body.result.structuredContent.reasonCode, "unconfirmed_payment");
+      assert.equal(mem.state.orders.length, 0);
+
+      // 2b. Create order as pending, then confirm payment WITHOUT line items (matching orderNumber + totalCents)
+      const createdPending = await callMcp({
+        jsonrpc: "2.0",
+        id: 111,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: {
+            mode: "commit",
+            source: "barfexpress_import",
+            merchant: "BARFEXPRESS",
+            orderNumber: "BE-2026-1001",
+            orderDate: "2026-06-10",
+            dateBasis: "order_date",
+            currency: "EUR",
+            paymentStatus: "pending",
+            items: [{ name: "Rind", quantity: 1, weightGrams: 5000, lineTotalCents: 3000 }],
+            discountCents: 0,
+            deliveryCents: 500,
+            totalCents: 3500,
+            evidenceType: "order_confirmation",
+            sourceDigest: "sha256:order-1001"
+          }
+        }
+      }, { token: importerToken });
+      assert.equal(createdPending.body.result.structuredContent.status, "created");
+
+      // Payment confirmation with wrong totalCents -> needs_review, no change
+      const wrongTotalPayment = await callMcp({
+        jsonrpc: "2.0",
+        id: 112,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: {
+            mode: "commit",
+            source: "barfexpress_import",
+            merchant: "BARFEXPRESS",
+            orderNumber: "BE-2026-1001",
+            orderDate: "2026-06-11",
+            dateBasis: "payment_date",
+            currency: "EUR",
+            paymentStatus: "paid",
+            items: [],
+            totalCents: 3600,
+            evidenceType: "payment_confirmation",
+            sourceDigest: "sha256:pay-wrong"
+          }
+        }
+      }, { token: importerToken });
+      assert.equal(wrongTotalPayment.body.result.structuredContent.status, "needs_review");
+      assert.equal(wrongTotalPayment.body.result.structuredContent.reasonCode, "payment_amount_mismatch");
+      assert.equal(mem.state.orders[0].payment_status, "pending");
+
+      // Payment confirmation with matching orderNumber + totalCents and empty items -> updates ONLY status
+      const okPayment = await callMcp({
+        jsonrpc: "2.0",
+        id: 113,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: {
+            mode: "commit",
+            source: "barfexpress_import",
+            merchant: "BARFEXPRESS",
+            orderNumber: "BE-2026-1001",
+            orderDate: "2026-06-11",
+            dateBasis: "payment_date",
+            currency: "EUR",
+            paymentStatus: "paid",
+            items: [],
+            totalCents: 3500,
+            evidenceType: "payment_confirmation",
+            sourceDigest: "sha256:pay-ok"
+          }
+        }
+      }, { token: importerToken });
+      assert.equal(okPayment.body.result.structuredContent.status, "updated_payment_status");
+      assert.equal(mem.state.orders[0].payment_status, "paid");
+      assert.equal(mem.state.orderItems.length, 1);
+
+      // 5a. Two distinct orders with DIFFERENT orderNumbers on same date & exact same price -> BOTH saved
+      const secondDistinctOrder = await callMcp({
+        jsonrpc: "2.0",
+        id: 114,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: {
+            mode: "commit",
+            source: "barfexpress_import",
+            merchant: "BARFEXPRESS",
+            orderNumber: "BE-2026-1002",
+            orderDate: "2026-06-10",
+            dateBasis: "order_date",
+            currency: "EUR",
+            paymentStatus: "pending",
+            items: [{ name: "Rind", quantity: 1, weightGrams: 5000, lineTotalCents: 3000 }],
+            discountCents: 0,
+            deliveryCents: 500,
+            totalCents: 3500,
+            evidenceType: "order_confirmation",
+            sourceDigest: "sha256:order-1002"
+          }
+        }
+      }, { token: importerToken });
+      assert.equal(secondDistinctOrder.body.result.structuredContent.status, "created");
+      assert.equal(mem.state.orders.length, 2);
+
+      // 5b. Import -> Manual via POST /api/expenses with same date/amount/weight -> 409 conflict
+      const manualDupRes = createMockResponse();
+      await expensesHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: {
+          date: "2026-06-10",
+          type: "Мясо",
+          description: "BARFEXPRESS",
+          kilograms: 5,
+          pricePerKg: 6,
+          deliveryCost: 5
+        }
+      }, manualDupRes);
+      assert.equal(manualDupRes.statusCode, 409);
+
+      // 3. Full v5 export -> wipe DB -> restoreFullBackup -> dedup keys preserved!
+      const exportRes = createMockResponse();
+      await weightsHandler({
+        method: "GET",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        query: { export: "1" }
+      }, exportRes);
+      const v5Backup = JSON.parse(exportRes.body);
+      assert.equal(v5Backup.schemaVersion, 5);
+      assert.equal(v5Backup.structuredOrders.length, 2);
+
+      mem.state.records = [];
+      mem.state.orders = [];
+      mem.state.orderItems = [];
+      const restoreRes = createMockResponse();
+      await weightsHandler({
+        method: "POST",
+        headers: { cookie: `${auth.REMEMBER_COOKIE_NAME}=admin-cookie-secret` },
+        body: { action: "restoreFullBackup", backup: v5Backup }
+      }, restoreRes);
+      assert.equal(restoreRes.statusCode, 200);
+      assert.equal(restoreRes.body.importHistoryRestored, true);
+      assert.equal(mem.state.orders.length, 2);
+      assert.equal(mem.state.orderItems.length, 2);
+
+      // Re-importing BE-2026-1002 after v5 restore MUST be deduplicated (unchanged)
+      const reimportAfterRestore = await callMcp({
+        jsonrpc: "2.0",
+        id: 115,
+        method: "tools/call",
+        params: {
+          name: "record_expense_order",
+          arguments: {
+            mode: "commit",
+            source: "barfexpress_import",
+            merchant: "BARFEXPRESS",
+            orderNumber: "BE-2026-1002",
+            orderDate: "2026-06-10",
+            dateBasis: "order_date",
+            currency: "EUR",
+            paymentStatus: "pending",
+            items: [{ name: "Rind", quantity: 1, weightGrams: 5000, lineTotalCents: 3000 }],
+            discountCents: 0,
+            deliveryCents: 500,
+            totalCents: 3500,
+            evidenceType: "order_confirmation",
+            sourceDigest: "sha256:order-1002"
+          }
+        }
+      }, { token: importerToken });
+      assert.equal(reimportAfterRestore.body.result.structuredContent.status, "unchanged");
+
+      // 4. History without 500-row truncation + expense snapshots + stable keyset pagination
+      const histPage1 = await callMcp({
+        jsonrpc: "2.0",
+        id: 116,
+        method: "tools/call",
+        params: { name: "read_barf_data", arguments: { dataset: "history", limit: 2 } }
+      }, { token: ownerToken });
+      const hp1 = histPage1.body.result.structuredContent;
+      assert.ok(hp1.bounds.totalCount > 505);
+
+      // Insert a brand-new backup at the head between page 1 and page 2
+      mem.state.backups.push({
+        id: "snap-brand-new",
+        created_at: "2026-12-31T23:59:59.000Z",
+        type: "snapshot",
+        records: []
+      });
+
+      const histPage2 = await callMcp({
+        jsonrpc: "2.0",
+        id: 117,
+        method: "tools/call",
+        params: { name: "read_barf_data", arguments: { dataset: "history", limit: 2, cursor: hp1.nextCursor } }
+      }, { token: ownerToken });
+      const hp2 = histPage2.body.result.structuredContent;
+      const p1Ids = new Set(hp1.items.map((x) => x.id));
+      for (const item of hp2.items) {
+        assert.ok(!p1Ids.has(item.id), "Keyset pagination must not duplicate items when new rows arrive");
+      }
+
+      // Expense snapshot read-only lookup
+      const expSnapRead = await callMcp({
+        jsonrpc: "2.0",
+        id: 118,
+        method: "tools/call",
+        params: { name: "read_barf_data", arguments: { dataset: "history", snapshotId: "db:expense_snapshot:exp-snap-1" } }
+      }, { token: ownerToken });
+      assert.equal(expSnapRead.body.result.structuredContent.items.length, 1);
+      assert.equal(expSnapRead.body.result.structuredContent.items[0].source, "expense_snapshot_read_only");
     });
   } finally {
     db.setQueryImplementationForTests(null);

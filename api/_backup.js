@@ -1,6 +1,8 @@
-const { normalizeExpenseOrders } = require("./_expenses");
+const { randomUUID } = require("crypto");
+const { LOCK_KEYS, hasDatabase, storageUnavailableError, withTransaction } = require("./_db");
+const { normalizeExpenseOrders, writeExpenseOrders } = require("./_expenses");
 const { DEFAULT_AVATAR_URL, normalizeFeedingSettings } = require("./_profile");
-const { normalizeRecords } = require("./_weights");
+const { normalizeRecords, writeRecords } = require("./_weights");
 
 const FULL_BACKUP_SCHEMA_VERSION = 4;
 const FULL_BACKUP_V5_SCHEMA_VERSION = 5;
@@ -8,7 +10,7 @@ const FULL_BACKUP_V5_SCHEMA_VERSION = 5;
 function sanitizeStructuredOrderForBackup(order) {
   if (!order || typeof order !== "object") return null;
   return {
-    id: String(order.id || ""),
+    id: String(order.id || randomUUID()),
     source: String(order.source || "manual"),
     merchant: String(order.merchant || ""),
     merchantNormalized: String(order.merchantNormalized || ""),
@@ -29,12 +31,13 @@ function sanitizeStructuredOrderForBackup(order) {
     evidenceType: order.evidenceType ?? null,
     sourceDigest: order.sourceDigest ?? null,
     operationId: order.operationId ?? null,
+    revision: Number(order.revision || 1),
     createdAt: order.createdAt || null,
     updatedAt: order.updatedAt || null,
     items: Array.isArray(order.items)
-      ? order.items.map((item) => ({
-          id: String(item.id || ""),
-          lineIndex: Number(item.lineIndex || 0),
+      ? order.items.map((item, idx) => ({
+          id: String(item.id || randomUUID()),
+          lineIndex: Number.isInteger(item.lineIndex) ? item.lineIndex : idx,
           name: String(item.name || ""),
           quantity: Number(item.quantity || 1),
           weightGrams: item.weightGrams ?? null,
@@ -94,9 +97,116 @@ function parseFullBackupPayload(raw) {
   };
 }
 
+async function restoreFullBackupPayload(raw, { actor = "unknown", queryFn = null } = {}) {
+  if (!hasDatabase()) throw storageUnavailableError();
+  const parsed = parseFullBackupPayload(raw);
+
+  const runRestore = async (txQuery) => {
+    const nowIso = new Date().toISOString();
+    const savedRecords = await writeRecords(parsed.records, {
+      queryFn: txQuery,
+      auditEvent: {
+        action: "restore_full_backup",
+        actor,
+        schemaVersion: parsed.schemaVersion,
+        recordCount: parsed.records.length,
+        expenseCount: parsed.expenses.length,
+        structuredOrderCount: parsed.structuredOrders.length,
+        importHistoryRestored: parsed.importHistoryRestored
+      }
+    });
+
+    await txQuery(
+      `INSERT INTO porschik_state (id, profile, updated_at)
+       VALUES (1, $1::jsonb, $2)
+       ON CONFLICT (id) DO UPDATE SET profile = EXCLUDED.profile, updated_at = EXCLUDED.updated_at`,
+      [JSON.stringify({ ...parsed.profile, updatedAt: parsed.profile.updatedAt || nowIso }), nowIso]
+    );
+
+    const savedExpenses = await writeExpenseOrders(parsed.expenses, { queryFn: txQuery });
+
+    if (parsed.importHistoryRestored) {
+      await txQuery("DELETE FROM porschik_order_items", []);
+      await txQuery("DELETE FROM porschik_orders", []);
+      for (const order of parsed.structuredOrders) {
+        await txQuery(
+          `INSERT INTO porschik_orders (
+             id, source, merchant, merchant_normalized, order_number, order_number_normalized,
+             order_key, order_date, date_basis, currency, payment_status,
+             subtotal_cents, discount_cents, delivery_cents, total_cents, total_weight_grams,
+             category, description, evidence_type, source_digest, operation_id,
+             revision, created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, $9, $10, $11,
+             $12, $13, $14, $15, $16,
+             $17, $18, $19, $20, $21,
+             $22, $23, $24
+           )`,
+          [
+            order.id,
+            order.source,
+            order.merchant,
+            order.merchantNormalized,
+            order.orderNumber,
+            order.orderNumberNormalized,
+            order.orderKey,
+            order.orderDate,
+            order.dateBasis,
+            order.currency,
+            order.paymentStatus,
+            order.subtotalCents,
+            order.discountCents,
+            order.deliveryCents,
+            order.totalCents,
+            order.totalWeightGrams,
+            order.category,
+            order.description,
+            order.evidenceType,
+            order.sourceDigest,
+            order.operationId,
+            order.revision || 1,
+            order.createdAt || nowIso,
+            order.updatedAt || nowIso
+          ]
+        );
+        for (const item of order.items) {
+          await txQuery(
+            `INSERT INTO porschik_order_items (
+               id, order_id, line_index, name, quantity, weight_grams, line_total_cents
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+              item.id,
+              order.id,
+              item.lineIndex,
+              item.name,
+              item.quantity,
+              item.weightGrams,
+              item.lineTotalCents
+            ]
+          );
+        }
+      }
+    }
+
+    return {
+      schemaVersion: parsed.schemaVersion,
+      records: savedRecords,
+      profile: parsed.profile,
+      expenses: savedExpenses,
+      structuredOrders: parsed.structuredOrders,
+      importHistoryRestored: parsed.importHistoryRestored
+    };
+  };
+
+  if (queryFn) return runRestore(queryFn);
+  return withTransaction(runRestore, { lockKey: LOCK_KEYS.expenses });
+}
+
 module.exports = {
   FULL_BACKUP_SCHEMA_VERSION,
   FULL_BACKUP_V5_SCHEMA_VERSION,
   buildFullBackupPayload,
-  parseFullBackupPayload
+  parseFullBackupPayload,
+  restoreFullBackupPayload
 };

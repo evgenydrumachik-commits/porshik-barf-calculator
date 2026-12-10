@@ -116,17 +116,18 @@ function resolveSummaryDateRange(domain, { from, to, defaultDays, today }) {
   return { from: resolvedFrom, to: resolvedTo, spanDays };
 }
 
-function encodeCursor(offset) {
-  return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64url");
+function encodeCursor(payload) {
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
 function decodeCursor(cursor) {
-  if (!cursor) return 0;
+  if (!cursor) return null;
   try {
     const parsed = JSON.parse(Buffer.from(String(cursor), "base64url").toString("utf8"));
-    const offset = Number(parsed?.offset);
-    if (!Number.isInteger(offset) || offset < 0) throw new Error("invalid");
-    return offset;
+    if (typeof parsed?.afterKey === "string" && parsed.afterKey.length > 0) {
+      return { afterKey: parsed.afterKey, direction: parsed.direction === "desc" ? "desc" : "asc" };
+    }
+    throw new Error("invalid");
   } catch {
     throw badRequest("Invalid pagination cursor");
   }
@@ -457,13 +458,16 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
   if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > MAX_READ_LIMIT) {
     throw badRequest(`limit must be an integer between 1 and ${MAX_READ_LIMIT}`);
   }
-  const offset = decodeCursor(args?.cursor);
+  const cursorState = decodeCursor(args?.cursor);
   const asOf = now.toISOString();
 
   const exactId = args?.id ? String(args.id).trim() : null;
   const exactOrderNumber = args?.orderNumber ? normalizeOrderNumber(args.orderNumber) : null;
 
   let allItems = [];
+  let sortDirection = "asc";
+  let keyForItem = (item) => String(item.id || item.date || "");
+
   if (dataset === "diary") {
     const state = await readActualState(query);
     allItems = state.records
@@ -474,6 +478,7 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
         revision: computeDiaryRecordRevision(record),
         source: "diary"
       }));
+    keyForItem = (item) => String(item.date);
   } else if (dataset === "profile") {
     const domain = await loadDomain();
     const state = await readActualState(query);
@@ -484,6 +489,7 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
       updatedAt: state.profile.updatedAt,
       source: "profile"
     }];
+    keyForItem = () => "profile";
   } else if (dataset === "feeding_plan") {
     const domain = await loadDomain();
     const state = await readActualState(query);
@@ -502,6 +508,7 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
       currentPlan: domain.feedingPlanForDate(today, dogProfile),
       source: "feeding_plan"
     }];
+    keyForItem = () => "feeding_plan";
   } else if (dataset === "expense_orders") {
     const [state, structured] = await Promise.all([
       readActualState(query),
@@ -515,15 +522,56 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
       .filter((order) => (!exactId || order.id === exactId))
       .filter((order) => (!exactOrderNumber || normalizeOrderNumber(order.orderNumber || "") === exactOrderNumber))
       .sort((a, b) => a.orderDate.localeCompare(b.orderDate) || a.id.localeCompare(b.id));
+    keyForItem = (item) => `${item.orderDate}|${item.id}`;
   } else if (dataset === "history") {
+    const scopes = Array.isArray(authInfo?.scopes) ? authInfo.scopes : [];
     const snapshotId = args?.snapshotId ? String(args.snapshotId).trim() : null;
     if (snapshotId) {
-      const cleanId = snapshotId.startsWith("db:backup:") ? snapshotId.slice("db:backup:".length) : snapshotId;
-      const rows = await query(
-        "SELECT id, created_at, type, records FROM porschik_backups WHERE id = $1",
-        [cleanId]
-      );
-      if (!rows[0]) {
+      const isExpenseSnapshot = snapshotId.startsWith("db:expense_snapshot:");
+      const cleanId = snapshotId
+        .replace(/^db:backup:/, "")
+        .replace(/^db:expense_snapshot:/, "");
+
+      if (!isExpenseSnapshot && scopes.includes("feeding:read")) {
+        const rows = await query(
+          "SELECT id, created_at, type, records FROM porschik_backups WHERE id = $1",
+          [cleanId]
+        );
+        if (rows[0]) {
+          const snapshotRecords = normalizeRecords(rows[0].records || [])
+            .filter((record) => (!from || record.date >= from) && (!to || record.date <= to));
+          allItems = snapshotRecords.map((record) => ({
+            ...record,
+            snapshotId: String(rows[0].id),
+            snapshotType: String(rows[0].type),
+            snapshotCreatedAt: new Date(rows[0].created_at).toISOString(),
+            source: "snapshot_read_only"
+          }));
+          keyForItem = (item) => String(item.date);
+        }
+      }
+
+      if (!allItems.length && scopes.includes("expenses:read")) {
+        const expRows = await query(
+          "SELECT id, created_at, orders FROM porschik_expense_snapshots WHERE id = $1",
+          [cleanId]
+        );
+        if (expRows[0]) {
+          const snapshotOrders = normalizeExpenseOrders(expRows[0].orders || [])
+            .map(projectLegacyExpenseToUnified)
+            .filter((order) => (!from || order.orderDate >= from) && (!to || order.orderDate <= to));
+          allItems = snapshotOrders.map((order) => ({
+            ...order,
+            snapshotId: String(expRows[0].id),
+            snapshotType: "expense_snapshot",
+            snapshotCreatedAt: new Date(expRows[0].created_at).toISOString(),
+            source: "expense_snapshot_read_only"
+          }));
+          keyForItem = (item) => `${item.orderDate}|${item.id}`;
+        }
+      }
+
+      if (!allItems.length) {
         return {
           status: "no_data",
           dataset,
@@ -534,25 +582,29 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
           nextCursor: null
         };
       }
-      const snapshotRecords = normalizeRecords(rows[0].records || [])
-        .filter((record) => (!from || record.date >= from) && (!to || record.date <= to));
-      allItems = snapshotRecords.map((record) => ({
-        ...record,
-        snapshotId: String(rows[0].id),
-        snapshotType: String(rows[0].type),
-        snapshotCreatedAt: new Date(rows[0].created_at).toISOString(),
-        source: "snapshot_read_only"
-      }));
     } else {
-      const scopes = Array.isArray(authInfo?.scopes) ? authInfo.scopes : [];
-      const [backupRows, auditRows] = await Promise.all([
-        query("SELECT id, created_at, type FROM porschik_backups ORDER BY created_at DESC LIMIT 500"),
-        query("SELECT id, created_at, event FROM porschik_audit ORDER BY created_at DESC LIMIT 500")
+      sortDirection = "desc";
+      const [backupRows, expenseSnapshotRows, auditRows] = await Promise.all([
+        scopes.includes("feeding:read")
+          ? query("SELECT id, created_at, type FROM porschik_backups ORDER BY created_at DESC, id DESC")
+          : Promise.resolve([]),
+        scopes.includes("expenses:read")
+          ? query("SELECT id, created_at, orders FROM porschik_expense_snapshots ORDER BY created_at DESC, id DESC")
+          : Promise.resolve([]),
+        query("SELECT id, created_at, event FROM porschik_audit ORDER BY created_at DESC, id DESC")
       ]);
       const backupItems = (Array.isArray(backupRows) ? backupRows : []).map((row) => ({
         entryType: "diary_snapshot",
         id: String(row.id),
         snapshotType: String(row.type),
+        createdAt: new Date(row.created_at).toISOString(),
+        date: new Date(row.created_at).toISOString().slice(0, 10)
+      }));
+      const expenseSnapshotItems = (Array.isArray(expenseSnapshotRows) ? expenseSnapshotRows : []).map((row) => ({
+        entryType: "expense_snapshot",
+        id: String(row.id),
+        snapshotType: "expense_snapshot",
+        orderCount: Array.isArray(row.orders) ? row.orders.length : 0,
         createdAt: new Date(row.created_at).toISOString(),
         date: new Date(row.created_at).toISOString().slice(0, 10)
       }));
@@ -568,17 +620,28 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
           date: item.createdAt ? item.createdAt.slice(0, 10) : ""
         }));
 
-      allItems = [...backupItems, ...auditItems]
+      keyForItem = (item) => `${item.createdAt || ""}|${item.entryType}|${item.id}`;
+      allItems = [...backupItems, ...expenseSnapshotItems, ...auditItems]
         .filter((item) => (!from || (item.date && item.date >= from)) && (!to || (item.date && item.date <= to)))
         .filter((item) => (!exactId || item.id === exactId))
-        .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+        .sort((a, b) => keyForItem(b).localeCompare(keyForItem(a)));
     }
   }
 
   const totalCount = allItems.length;
-  const pageItems = allItems.slice(offset, offset + limitRaw);
-  const nextCursor = offset + pageItems.length < totalCount
-    ? encodeCursor(offset + pageItems.length)
+  const filteredAfterCursor = cursorState
+    ? allItems.filter((item) => {
+      const k = keyForItem(item);
+      return sortDirection === "desc"
+        ? k.localeCompare(cursorState.afterKey) < 0
+        : k.localeCompare(cursorState.afterKey) > 0;
+    })
+    : allItems;
+
+  const pageItems = filteredAfterCursor.slice(0, limitRaw);
+  const hasMore = filteredAfterCursor.length > pageItems.length;
+  const nextCursor = hasMore && pageItems.length > 0
+    ? encodeCursor({ afterKey: keyForItem(pageItems.at(-1)), direction: sortDirection })
     : null;
 
   return {
@@ -591,7 +654,6 @@ async function readBarfData(args = {}, { authInfo, now = new Date() } = {}) {
       to,
       totalCount,
       returnedCount: pageItems.length,
-      offset,
       limit: limitRaw
     },
     items: pageItems,

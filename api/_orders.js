@@ -177,16 +177,71 @@ function validateAndNormalizeOrderInput(input, effectiveSource) {
     };
   }
 
-  if (effectiveSource === "barfexpress_import" && evidenceType === "invoice" && paymentStatus === "paid") {
+  if (effectiveSource === "barfexpress_import" && paymentStatus === "paid" && evidenceType !== "payment_confirmation") {
     return {
       ok: false,
       status: "needs_review",
-      reasonCode: "invoice_cannot_confirm_payment",
-      message: "An invoice without payment confirmation cannot mark an order as paid"
+      reasonCode: "unconfirmed_payment",
+      message: "An imported order cannot be marked paid without payment_confirmation evidence"
     };
   }
 
   const rawItems = Array.isArray(input?.items) ? input.items : [];
+  const isPaymentConfirmationOnly = evidenceType === "payment_confirmation"
+    && paymentStatus === "paid"
+    && rawItems.length === 0;
+
+  if (isPaymentConfirmationOnly) {
+    const totalCents = Number(input?.totalCents);
+    if (!orderNumberNormalized) {
+      return {
+        ok: false,
+        status: "needs_review",
+        reasonCode: "missing_order_number_for_payment",
+        message: "orderNumber is required for payment_confirmation without items"
+      };
+    }
+    if (!Number.isInteger(totalCents) || totalCents < 0 || totalCents > 10_000_000) {
+      return {
+        ok: false,
+        status: "needs_review",
+        reasonCode: "missing_or_invalid_total",
+        message: "totalCents must be a non-negative integer"
+      };
+    }
+    const orderKey = buildOrderKey(merchant, orderNumber);
+    const operationId = input?.operationId ? String(input.operationId).trim().slice(0, 128) : null;
+    const sourceDigest = input?.sourceDigest ? String(input.sourceDigest).trim().slice(0, 128) : null;
+    return {
+      ok: true,
+      mode,
+      normalized: {
+        source: effectiveSource,
+        paymentConfirmationOnly: true,
+        merchant,
+        merchantNormalized,
+        orderNumber,
+        orderNumberNormalized,
+        orderKey,
+        orderDate,
+        dateBasis,
+        currency,
+        paymentStatus,
+        subtotalCents: 0,
+        discountCents: 0,
+        deliveryCents: 0,
+        totalCents,
+        totalWeightGrams: null,
+        category: String(input?.category || "BARF").trim().slice(0, 40) || "BARF",
+        description: String(input?.description || "").trim().slice(0, 120),
+        evidenceType,
+        sourceDigest,
+        operationId,
+        items: []
+      }
+    };
+  }
+
   if (!rawItems.length || rawItems.length > 100) {
     return {
       ok: false,
@@ -540,7 +595,61 @@ async function readAllOrdersForDeduplication(queryFn) {
   return { legacyOrders, structuredOrders: structured.orders };
 }
 
+function findStructuredConflictForLegacy(legacyOrder, structuredOrders) {
+  const legacyDesc = String(legacyOrder?.description || "").toUpperCase();
+  const legacyDate = String(legacyOrder?.date || "").slice(0, 10);
+  const legacyTotalCents = Math.round(Number(legacyOrder?.totalCost || 0) * 100);
+  const legacyWeightGrams = Math.round(Number(legacyOrder?.kilograms || 0) * 1000);
+
+  for (const order of Array.isArray(structuredOrders) ? structuredOrders : []) {
+    if (order.orderNumberNormalized && legacyDesc.includes(order.orderNumberNormalized)) {
+      return { order, reason: "order_number_matches_structured_order" };
+    }
+    const dayDiff = daysDifference(order.orderDate, legacyDate);
+    const sameAmount = Math.abs(Number(order.totalCents || 0) - legacyTotalCents) <= 1;
+    const sameWeight = order.totalWeightGrams != null
+      && Math.abs(legacyWeightGrams - order.totalWeightGrams) <= 50;
+    const sameMerchantHint = legacyDesc.includes(order.merchantNormalized)
+      || (order.merchantNormalized === "BARFEXPRESS" && legacyDesc.includes("BARF"));
+    if (dayDiff <= 3 && sameAmount && (sameWeight || sameMerchantHint)) {
+      return { order, reason: "similar_structured_order_exists" };
+    }
+  }
+  return null;
+}
+
 function evaluateDeduplication(normalized, { legacyOrders, structuredOrders }) {
+  if (normalized.paymentConfirmationOnly) {
+    const existingByKey = normalized.orderKey
+      ? structuredOrders.find((order) => order.orderKey === normalized.orderKey) || null
+      : null;
+    if (!existingByKey) {
+      return {
+        action: "needs_review",
+        reasonCode: "order_not_found_for_payment"
+      };
+    }
+    if (existingByKey.currency !== normalized.currency || existingByKey.totalCents !== normalized.totalCents) {
+      return {
+        action: "needs_review",
+        reasonCode: "payment_amount_mismatch",
+        existingOrder: existingByKey
+      };
+    }
+    if (existingByKey.paymentStatus === "paid") {
+      return {
+        action: "unchanged",
+        reasonCode: "already_paid",
+        existingOrder: existingByKey
+      };
+    }
+    return {
+      action: "update_payment_status",
+      reasonCode: "payment_confirmed",
+      existingOrder: existingByKey
+    };
+  }
+
   if (normalized.orderKey) {
     const existingByKey = structuredOrders.find((order) => order.orderKey === normalized.orderKey) || null;
     if (existingByKey) {
@@ -576,19 +685,35 @@ function evaluateDeduplication(normalized, { legacyOrders, structuredOrders }) {
     };
   }
 
-  if (!normalized.orderKey) {
-    const similar = structuredOrders.find((order) => (
-      order.merchantNormalized === normalized.merchantNormalized
-      && daysDifference(order.orderDate, normalized.orderDate) <= 3
-      && order.totalCents === normalized.totalCents
-    ));
-    if (similar) {
-      return {
-        action: "needs_review",
-        reasonCode: "similar_order_exists",
-        existingOrder: similar
-      };
+  const similarWithoutDistinctNumbers = structuredOrders.find((order) => {
+    // Two orders with distinct explicit order numbers are separate orders even with the same price.
+    if (normalized.orderKey && order.orderKey && normalized.orderKey !== order.orderKey) {
+      return false;
     }
+    if (order.merchantNormalized !== normalized.merchantNormalized) {
+      return false;
+    }
+    if (daysDifference(order.orderDate, normalized.orderDate) > 3) {
+      return false;
+    }
+    if (order.totalCents !== normalized.totalCents) {
+      return false;
+    }
+    if (
+      normalized.totalWeightGrams != null
+      && order.totalWeightGrams != null
+      && Math.abs(order.totalWeightGrams - normalized.totalWeightGrams) > 50
+    ) {
+      return false;
+    }
+    return true;
+  });
+  if (similarWithoutDistinctNumbers) {
+    return {
+      action: "needs_review",
+      reasonCode: "similar_order_exists",
+      existingOrder: similarWithoutDistinctNumbers
+    };
   }
 
   return { action: "create", reasonCode: "new_order" };
@@ -917,6 +1042,7 @@ async function recordStructuredOrder(input, { authInfo, autoImportEnabled = isAu
 
 module.exports = {
   buildOrderKey,
+  findStructuredConflictForLegacy,
   hydrateStructuredOrders,
   isAutoImportEnabled,
   normalizeMerchant,
