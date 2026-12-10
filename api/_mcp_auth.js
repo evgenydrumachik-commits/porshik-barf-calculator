@@ -1,4 +1,4 @@
-const { createHmac, createPublicKey, timingSafeEqual, verify } = require("crypto");
+const { createHash, createHmac, createPublicKey, timingSafeEqual, verify } = require("crypto");
 
 const MCP_SCOPES = Object.freeze([
   "feeding:read",
@@ -9,9 +9,23 @@ const MCP_SCOPES = Object.freeze([
 ]);
 
 const VALID_SCOPE_SET = new Set(MCP_SCOPES);
+const USERINFO_CACHE_TTL_MS = 300_000;
+const USERINFO_TIMEOUT_MS = 4_000;
+const USERINFO_CACHE_MAX_ENTRIES = 1_000;
 
 let customVerifierForTests = null;
 let jwksCache = { url: "", keys: [], fetchedAt: 0 };
+const userinfoCache = new Map();
+
+class McpAuthError extends Error {
+  constructor(reason, statusCode = 401, oauthError = "invalid_token", message = "Invalid access token") {
+    super(message);
+    this.name = "McpAuthError";
+    this.reason = reason;
+    this.statusCode = statusCode;
+    this.oauthError = oauthError;
+  }
+}
 
 function base64UrlDecodeToBuffer(segment) {
   const normalized = String(segment || "").replace(/-/g, "+").replace(/_/g, "/");
@@ -28,6 +42,10 @@ function splitCsv(value) {
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+function normalizeIssuer(value) {
+  return String(value || "").trim().replace(/\/+$/, "");
 }
 
 function normalizeResourceUrl(value) {
@@ -80,7 +98,7 @@ function buildProtectedResourceMetadata(request) {
   return {
     resource,
     authorization_servers: authServers,
-    scopes_supported: [...MCP_SCOPES],
+    scopes_supported: ["openid", "email", ...MCP_SCOPES],
     bearer_methods_supported: ["header"]
   };
 }
@@ -94,20 +112,36 @@ function formatWwwAuthenticate({ error, errorDescription = "", scope = "", resou
   return `Bearer ${parts.join(", ")}`;
 }
 
-function extractScopes(claims) {
+function extractTokenScopes(claims) {
   const raw = [];
-  if (typeof claims?.scope === "string") {
-    raw.push(...claims.scope.split(/\s+/));
+  for (const value of [claims?.scope, claims?.scopes, claims?.scp]) {
+    if (typeof value === "string") raw.push(...value.split(/\s+/));
+    else if (Array.isArray(value)) raw.push(...value);
   }
-  if (Array.isArray(claims?.scopes)) {
-    raw.push(...claims.scopes);
+  return new Set(raw.map((item) => String(item || "").trim()).filter(Boolean));
+}
+
+function extractScopes(claims) {
+  return [...extractTokenScopes(claims)].filter((scope) => VALID_SCOPE_SET.has(scope));
+}
+
+function extractEmailClaim(claims) {
+  const normalizeVerifiedEmail = (value, verified) => {
+    if (verified === false || typeof value !== "string") return null;
+    const email = value.trim().toLowerCase();
+    return email && email.includes("@") ? email : null;
+  };
+
+  const standardEmail = normalizeVerifiedEmail(claims?.email, claims?.email_verified);
+  if (standardEmail) return standardEmail;
+
+  for (const [key, value] of Object.entries(claims || {})) {
+    if (!key.endsWith("/email")) continue;
+    const verifiedClaim = `${key.slice(0, -"/email".length)}/email_verified`;
+    const email = normalizeVerifiedEmail(value, claims[verifiedClaim]);
+    if (email) return email;
   }
-  if (typeof claims?.scp === "string") {
-    raw.push(...claims.scp.split(/\s+/));
-  } else if (Array.isArray(claims?.scp)) {
-    raw.push(...claims.scp);
-  }
-  return [...new Set(raw.map((item) => String(item || "").trim()).filter((item) => VALID_SCOPE_SET.has(item)))];
+  return null;
 }
 
 function extractAudiences(claims) {
@@ -117,6 +151,103 @@ function extractAudiences(claims) {
   else if (Array.isArray(aud)) values.push(...aud.map(String));
   if (typeof claims?.resource === "string") values.push(claims.resource);
   return values.map(normalizeResourceUrl).filter(Boolean);
+}
+
+function audienceIncludesUrl(claims, expectedUrl) {
+  const aud = claims?.aud;
+  const values = typeof aud === "string" ? [aud] : (Array.isArray(aud) ? aud : []);
+  const expected = normalizeResourceUrl(expectedUrl);
+  return values.some((value) => normalizeResourceUrl(value) === expected);
+}
+
+function logRejectedAuth(error, claims) {
+  if (!(error instanceof McpAuthError) || ![401, 403].includes(error.statusCode)) return;
+  try {
+    console.warn("[mcp-auth] rejected", JSON.stringify({
+      status: error.statusCode,
+      code: error.oauthError,
+      reason: error.reason,
+      hasSub: typeof claims?.sub === "string" && Boolean(claims.sub.trim()),
+      hasEmail: Boolean(extractEmailClaim(claims)),
+      scopes: extractScopes(claims),
+      hasAud: extractAudiences(claims).length > 0
+    }));
+  } catch {
+    // Diagnostics must never change the authentication result.
+  }
+}
+
+async function fetchUserinfoEmail(token, claims, expectedIssuer) {
+  const issuerBase = expectedIssuer.endsWith("/") ? expectedIssuer : `${expectedIssuer}/`;
+  const userinfoUrl = new URL("userinfo", issuerBase).toString();
+  const hasOpenIdScope = extractTokenScopes(claims).has("openid");
+  if (!hasOpenIdScope && !audienceIncludesUrl(claims, userinfoUrl)) {
+    throw new McpAuthError("userinfo_not_authorized");
+  }
+
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const now = Date.now();
+  const cached = userinfoCache.get(tokenHash);
+  if (cached?.expiresAt > now) {
+    userinfoCache.delete(tokenHash);
+    userinfoCache.set(tokenHash, cached);
+    return cached.email;
+  }
+  if (cached) userinfoCache.delete(tokenHash);
+
+  let response;
+  try {
+    response = await fetch(userinfoUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json"
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(USERINFO_TIMEOUT_MS)
+    });
+  } catch {
+    throw new McpAuthError("userinfo_request_failed");
+  }
+
+  if (!response?.ok) {
+    throw new McpAuthError("userinfo_request_failed");
+  }
+
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new McpAuthError("userinfo_invalid_response");
+  }
+
+  if (
+    !body
+    || typeof body !== "object"
+    || Array.isArray(body)
+    || body.sub !== claims?.sub
+    || body.email_verified !== true
+    || typeof body.email !== "string"
+    || !body.email.trim().includes("@")
+  ) {
+    throw new McpAuthError("userinfo_identity_mismatch");
+  }
+
+  const email = body.email.trim().toLowerCase();
+  const expiresAt = Number(claims?.exp) * 1000;
+  const ttl = Math.min(USERINFO_CACHE_TTL_MS, Math.max(0, expiresAt - Date.now()));
+  if (ttl > 0) {
+    const cacheNow = Date.now();
+    for (const [key, value] of userinfoCache) {
+      if (value.expiresAt <= cacheNow) userinfoCache.delete(key);
+    }
+    if (userinfoCache.size >= USERINFO_CACHE_MAX_ENTRIES) {
+      const oldestKey = userinfoCache.keys().next().value;
+      if (oldestKey !== undefined) userinfoCache.delete(oldestKey);
+    }
+    userinfoCache.set(tokenHash, { email, expiresAt: cacheNow + ttl });
+  }
+  return email;
 }
 
 async function fetchJwksKeys(jwksUri, forceRefresh = false) {
@@ -247,39 +378,56 @@ function checkMcpAuthConfiguration(request) {
   return { ok: true };
 }
 
-function validateClaimsAndBuildAuthInfo(claims, request) {
+async function validateClaimsAndBuildAuthInfo(claims, request, token, allowUserinfo) {
   const nowSeconds = Math.floor(Date.now() / 1000);
-  const exp = Number(claims?.exp);
-  if (!Number.isFinite(exp) || exp <= nowSeconds) {
-    throw new Error("Token is expired or missing exp");
+  const exp = claims?.exp;
+  if (
+    typeof exp !== "number"
+    || !Number.isFinite(exp)
+    || exp < nowSeconds - 60
+  ) {
+    throw new McpAuthError("invalid_expiration", 401, "invalid_token", "Token is expired or missing exp");
   }
   if (claims?.nbf !== undefined) {
-    const nbf = Number(claims.nbf);
-    if (!Number.isFinite(nbf) || nbf > nowSeconds + 30) {
-      throw new Error("Token is not yet valid");
+    const nbf = claims.nbf;
+    if (typeof nbf !== "number" || !Number.isFinite(nbf) || nbf > nowSeconds + 60) {
+      throw new McpAuthError("not_yet_valid", 401, "invalid_token", "Token is not yet valid");
     }
   }
 
   const expectedIssuer = String(process.env.MCP_OAUTH_ISSUER || "").trim();
-  if (!expectedIssuer || String(claims?.iss || "").trim() !== expectedIssuer) {
-    throw new Error("Invalid or unconfigured token issuer");
+  if (!expectedIssuer || normalizeIssuer(claims?.iss) !== normalizeIssuer(expectedIssuer)) {
+    throw new McpAuthError("issuer_mismatch", 401, "invalid_token", "Invalid or unconfigured token issuer");
   }
 
   const expectedResource = getExpectedResourceUrl(request);
   const audiences = extractAudiences(claims);
   if (!expectedResource || !audiences.includes(expectedResource)) {
-    throw new Error("Token audience does not match MCP resource");
+    throw new McpAuthError("resource_audience_mismatch", 401, "invalid_token", "Token audience does not match MCP resource");
   }
 
   const subject = String(claims?.sub || "").trim();
-  const email = String(claims?.email || "").trim().toLowerCase();
-  if (!subject && !email) {
-    throw new Error("Token missing subject identity");
-  }
+  let email = extractEmailClaim(claims);
 
   const ownerSubjects = splitCsv(process.env.MCP_OWNER_SUBJECTS).map((item) => item.toLowerCase());
   const importerSubjects = splitCsv(process.env.MCP_IMPORTER_SUBJECTS).map((item) => item.toLowerCase());
   const allowedSubjects = splitCsv(process.env.MCP_ALLOWED_SUBJECTS).map((item) => item.toLowerCase());
+  const allAllowlistSubjects = [...ownerSubjects, ...importerSubjects, ...allowedSubjects];
+  const subjectIsDirectlyAllowed = Boolean(subject) && allAllowlistSubjects.includes(subject.toLowerCase());
+
+  if (
+    allowUserinfo
+    && subject
+    && !subjectIsDirectlyAllowed
+    && !email
+    && allAllowlistSubjects.some((identifier) => identifier.includes("@"))
+  ) {
+    email = await fetchUserinfoEmail(token, claims, expectedIssuer);
+  }
+
+  if (!subject && !email) {
+    throw new McpAuthError("missing_subject_identity");
+  }
 
   const identifiers = [subject.toLowerCase(), email].filter(Boolean);
   const isOwner = ownerSubjects.length ? identifiers.some((id) => ownerSubjects.includes(id)) : false;
@@ -288,23 +436,27 @@ function validateClaimsAndBuildAuthInfo(claims, request) {
 
   const hasAllowlist = ownerSubjects.length > 0 || importerSubjects.length > 0 || allowedSubjects.length > 0;
   if (!hasAllowlist || (!isOwner && !isImporter && !isAllowed)) {
-    throw new Error("Caller identity is not allowed");
+    throw new McpAuthError("identity_not_allowed", 401, "invalid_token", "Caller identity is not allowed");
   }
 
   const scopes = extractScopes(claims);
   if (isImporter) {
     const disallowed = scopes.filter((scope) => scope !== "barfexpress:import");
     if (disallowed.length > 0 || !scopes.includes("barfexpress:import")) {
-      const error = new Error("Importer identity is restricted exclusively to barfexpress:import scope");
-      error.statusCode = 403;
-      error.oauthError = "insufficient_scope";
-      throw error;
+      throw new McpAuthError(
+        "importer_scope_restriction",
+        403,
+        "insufficient_scope",
+        "Importer identity is restricted exclusively to barfexpress:import scope"
+      );
     }
-  } else if (scopes.includes("barfexpress:import")) {
-    const error = new Error("Scope barfexpress:import is restricted exclusively to importer identities");
-    error.statusCode = 403;
-    error.oauthError = "insufficient_scope";
-    throw error;
+  } else if (!isOwner && scopes.includes("barfexpress:import")) {
+    throw new McpAuthError(
+      "import_scope_restriction",
+      403,
+      "insufficient_scope",
+      "Scope barfexpress:import is restricted to owner and importer identities"
+    );
   }
 
   const role = isImporter
@@ -337,42 +489,53 @@ async function authenticateMcpRequest(request) {
   const authHeader = String(request?.headers?.authorization || request?.headers?.Authorization || "").trim();
   const match = /^Bearer\s+(\S+)$/i.exec(authHeader);
   if (!match) {
+    const error = new McpAuthError(
+      "bearer_token_required",
+      401,
+      "invalid_token",
+      "Bearer access token is required"
+    );
+    logRejectedAuth(error, null);
     return {
       ok: false,
-      statusCode: 401,
-      error: "invalid_token",
-      errorDescription: "Bearer access token is required",
+      statusCode: error.statusCode,
+      error: error.oauthError,
+      errorDescription: error.message,
       wwwAuthenticate: formatWwwAuthenticate({
-        error: "invalid_token",
-        errorDescription: "Bearer access token is required",
+        error: error.oauthError,
+        errorDescription: error.message,
         resourceMetadataUrl
       })
     };
   }
 
   const token = match[1];
+  let claims = null;
+  let allowUserinfo = false;
   try {
-    let claims;
     if (customVerifierForTests) {
       claims = await customVerifierForTests(token, request);
     } else if (process.env.MCP_OAUTH_INTROSPECTION_URL) {
       claims = await introspectToken(token);
     } else {
       claims = await verifyJwtToken(token);
+      allowUserinfo = true;
     }
-    const authInfo = validateClaimsAndBuildAuthInfo(claims, request);
+    const authInfo = await validateClaimsAndBuildAuthInfo(claims, request, token, allowUserinfo);
     return { ok: true, authInfo, resourceMetadataUrl };
   } catch (error) {
-    const statusCode = error?.statusCode === 403 ? 403 : 401;
-    const oauthError = error?.oauthError || (statusCode === 403 ? "insufficient_scope" : "invalid_token");
+    const authError = error instanceof McpAuthError
+      ? error
+      : new McpAuthError("token_verification_failed");
+    logRejectedAuth(authError, claims);
     return {
       ok: false,
-      statusCode,
-      error: oauthError,
-      errorDescription: error?.message || "Invalid access token",
+      statusCode: authError.statusCode,
+      error: authError.oauthError,
+      errorDescription: authError.message,
       wwwAuthenticate: formatWwwAuthenticate({
-        error: oauthError,
-        errorDescription: error?.message || "Invalid access token",
+        error: authError.oauthError,
+        errorDescription: authError.message,
         resourceMetadataUrl
       })
     };
@@ -408,12 +571,18 @@ function setTokenVerifierForTests(verifier) {
 function resetMcpAuthForTests() {
   customVerifierForTests = null;
   jwksCache = { url: "", keys: [], fetchedAt: 0 };
+  clearUserinfoCacheForTests();
+}
+
+function clearUserinfoCacheForTests() {
+  userinfoCache.clear();
 }
 
 module.exports = {
   MCP_SCOPES,
   authenticateMcpRequest,
   buildProtectedResourceMetadata,
+  clearUserinfoCacheForTests,
   formatWwwAuthenticate,
   getExpectedResourceUrl,
   getProtectedResourceMetadataUrl,

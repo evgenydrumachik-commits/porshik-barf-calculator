@@ -12,6 +12,7 @@ const db = require("../api/_db");
 const profileMod = require("../api/_profile");
 const expensesHandler = require("../api/expenses");
 const mcpHandler = require("../api/mcp");
+const mcpAuth = require("../api/_mcp_auth");
 const metadataHandler = require("../api/oauth-protected-resource");
 const weightsHandler = require("../api/weights");
 
@@ -358,6 +359,7 @@ const TEST_ENV = {
   MCP_OAUTH_AUDIENCE: "https://porshik.example.test/api/mcp",
   MCP_OAUTH_AUTHORIZATION_SERVERS: "https://auth.example.test",
   MCP_OAUTH_HS256_SECRET: TEST_SECRET,
+  MCP_OWNER_SUBJECTS: undefined,
   MCP_ALLOWED_SUBJECTS: "owner-user,reader-user",
   MCP_IMPORTER_SUBJECTS: "barfexpress-importer",
   ADMIN_GOOGLE_EMAIL: "owner@example.test",
@@ -371,9 +373,10 @@ function makeToken({
   aud = TEST_ENV.MCP_OAUTH_AUDIENCE,
   exp = Math.floor(Date.now() / 1000) + 3600,
   nbf = Math.floor(Date.now() / 1000) - 10,
-  secret = TEST_SECRET
+  secret = TEST_SECRET,
+  extraClaims = {}
 } = {}) {
-  const payload = { sub, scope, iss, aud };
+  const payload = { sub, scope, iss, aud, ...extraClaims };
   if (exp !== null && exp !== undefined) payload.exp = exp;
   if (nbf !== null && nbf !== undefined) payload.nbf = nbf;
   return signHs256Jwt(payload, secret);
@@ -401,7 +404,7 @@ test("OAuth 2.1 protected resource metadata and closed auth enforcement", async 
     assert.equal(metaRes.body.resource, "https://porshik.example.test/api/mcp");
     assert.deepEqual(metaRes.body.authorization_servers, ["https://auth.example.test"]);
     assert.deepEqual(metaRes.body.bearer_methods_supported, ["header"]);
-    assert.ok(metaRes.body.scopes_supported.includes("barfexpress:import"));
+    assert.deepEqual(metaRes.body.scopes_supported, ["openid", "email", ...mcpAuth.MCP_SCOPES]);
 
     // Missing Bearer token -> 401 with WWW-Authenticate resource_metadata
     const noAuth = await callMcp({ jsonrpc: "2.0", id: 1, method: "tools/list" });
@@ -419,7 +422,7 @@ test("OAuth 2.1 protected resource metadata and closed auth enforcement", async 
     for (const badToken of [
       makeToken({ iss: "https://evil.example.test" }),
       makeToken({ aud: "https://other.example.test/api/mcp" }),
-      makeToken({ exp: Math.floor(Date.now() / 1000) - 60 }),
+      makeToken({ exp: Math.floor(Date.now() / 1000) - 61 }),
       makeToken({ exp: null }),
       makeToken({ sub: "stranger-user" }),
       makeToken({ secret: "wrong-secret" })
@@ -434,6 +437,12 @@ test("OAuth 2.1 protected resource metadata and closed auth enforcement", async 
       { token: makeToken({ sub: "barfexpress-importer", scope: "barfexpress:import diary:write" }) }
     );
     assert.equal(overprivilegedImporter.statusCode, 403);
+
+    const importerWithOnlyImportAndOidcScopes = await callMcp(
+      { jsonrpc: "2.0", id: 41, method: "tools/list" },
+      { token: makeToken({ sub: "barfexpress-importer", scope: "openid email barfexpress:import" }) }
+    );
+    assert.equal(importerWithOnlyImportAndOidcScopes.statusCode, 200);
 
     // Valid token -> initialize & tools/list returns exactly 5 tools with annotations
     const validToken = makeToken();
@@ -491,6 +500,351 @@ test("OAuth 2.1 protected resource metadata and closed auth enforcement", async 
       }
     }, { token: feedingOnlyToken });
     assert.equal(deniedDiaryWrite.statusCode, 403);
+  });
+});
+
+test("owner with advertised import scope can initialize, use tools, and remains blocked from automatic import commits", async () => {
+  const mem = createInMemoryDb({
+    records: [{
+      id: "2026-07-10",
+      date: "2026-07-10",
+      weightKg: 7.5,
+      meals: [
+        { slot: 1, grams: 180, skipped: false },
+        { slot: 2, grams: 180, skipped: false },
+        { slot: 3, grams: 180, skipped: false }
+      ],
+      comment: ""
+    }]
+  });
+  db.setQueryImplementationForTests(mem.runSql);
+
+  const order = {
+    source: "barfexpress_import",
+    merchant: "BARFEXPRESS",
+    orderNumber: "BE-2026-OAUTH",
+    orderDate: "2026-07-10",
+    dateBasis: "order_date",
+    currency: "EUR",
+    paymentStatus: "pending",
+    items: [{ name: "Rind Mix", quantity: 1, weightGrams: 1000, lineTotalCents: 2500 }],
+    discountCents: 0,
+    deliveryCents: 0,
+    totalCents: 2500,
+    evidenceType: "order_confirmation",
+    sourceDigest: "sha256:owner-oauth-import"
+  };
+
+  try {
+    await withEnv({
+      ...TEST_ENV,
+      MCP_OWNER_SUBJECTS: "owner-user",
+      MCP_ALLOWED_SUBJECTS: "reader-user",
+      BARFEXPRESS_AUTO_IMPORT_ENABLED: "false"
+    }, async () => {
+      const ownerToken = makeToken({
+        sub: "owner-user",
+        scope: "openid email feeding:read expenses:read diary:write orders:write barfexpress:import"
+      });
+      const protocolHeaders = { "MCP-Protocol-Version": "2026-07-28" };
+
+      const initialize = await callMcp({
+        jsonrpc: "2.0",
+        id: 201,
+        method: "initialize",
+        params: { protocolVersion: "2026-07-28" }
+      }, { token: ownerToken, headers: protocolHeaders });
+      assert.equal(initialize.statusCode, 200);
+      assert.equal(initialize.body.result.protocolVersion, "2026-07-28");
+      assert.equal(initialize.headers["mcp-protocol-version"], "2026-07-28");
+
+      const initializedNotification = await callMcp({
+        jsonrpc: "2.0",
+        method: "notifications/initialized"
+      }, { token: ownerToken, headers: protocolHeaders });
+      assert.equal(initializedNotification.statusCode, 202);
+      assert.equal(initializedNotification.body, null);
+      assert.equal(initializedNotification.headers["mcp-protocol-version"], "2026-07-28");
+
+      const ping = await callMcp({ jsonrpc: "2.0", id: 202, method: "ping" }, {
+        token: ownerToken,
+        headers: protocolHeaders
+      });
+      assert.equal(ping.statusCode, 200);
+      assert.equal(ping.headers["mcp-protocol-version"], "2026-07-28");
+
+      const tools = await callMcp({ jsonrpc: "2.0", id: 203, method: "tools/list" }, {
+        token: ownerToken,
+        headers: protocolHeaders
+      });
+      assert.equal(tools.statusCode, 200);
+      assert.deepEqual(tools.body.result.tools.map((tool) => tool.name), [
+        "get_feeding_summary",
+        "get_expense_summary",
+        "read_barf_data",
+        "write_diary_entry",
+        "record_expense_order"
+      ]);
+      assert.equal(tools.headers["mcp-protocol-version"], "2026-07-28");
+
+      const feeding = await callMcp({
+        jsonrpc: "2.0",
+        id: 204,
+        method: "tools/call",
+        params: {
+          name: "get_feeding_summary",
+          arguments: { from: "2026-07-10", to: "2026-07-10" }
+        }
+      }, { token: ownerToken, headers: protocolHeaders });
+      assert.equal(feeding.statusCode, 200);
+      assert.equal(feeding.body.result.structuredContent.status, "ok");
+      assert.equal(feeding.headers["mcp-protocol-version"], "2026-07-28");
+
+      const commit = await callMcp({
+        jsonrpc: "2.0",
+        id: 205,
+        method: "tools/call",
+        params: { name: "record_expense_order", arguments: { ...order, mode: "commit" } }
+      }, { token: ownerToken, headers: protocolHeaders });
+      assert.equal(commit.statusCode, 200);
+      assert.equal(commit.body.result.structuredContent.status, "needs_review");
+      assert.equal(commit.body.result.structuredContent.reasonCode, "auto_import_disabled");
+      assert.equal(commit.body.result.structuredContent.written, false);
+
+      const preview = await callMcp({
+        jsonrpc: "2.0",
+        id: 206,
+        method: "tools/call",
+        params: { name: "record_expense_order", arguments: { ...order, mode: "preview" } }
+      }, { token: ownerToken, headers: protocolHeaders });
+      assert.equal(preview.statusCode, 200);
+      assert.equal(preview.body.result.structuredContent.status, "preview");
+      assert.equal(preview.body.result.structuredContent.autoImportEnabled, false);
+      assert.equal(mem.state.orders.length, 0);
+    });
+  } finally {
+    db.setQueryImplementationForTests(null);
+  }
+});
+
+test("OIDC userinfo resolves verified owner email, caches lookups, and rejects invalid identities without leaking data", async () => {
+  const previousFetch = globalThis.fetch;
+  const previousWarn = console.warn;
+  const warnings = [];
+  const requests = [];
+  let responseBody;
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url: String(url), options });
+    return { ok: true, json: async () => structuredClone(responseBody) };
+  };
+  console.warn = (...args) => warnings.push(args);
+  mcpAuth.resetMcpAuthForTests();
+
+  try {
+    await withEnv({
+      ...TEST_ENV,
+      MCP_OWNER_SUBJECTS: "owner@example.com",
+      MCP_ALLOWED_SUBJECTS: undefined,
+      MCP_IMPORTER_SUBJECTS: undefined
+    }, async () => {
+      const userinfoUrl = "https://auth.example.test/userinfo";
+      const makeRequest = (token) => ({
+        headers: {
+          host: "porshik.example.test",
+          "x-forwarded-proto": "https",
+          authorization: `Bearer ${token}`
+        }
+      });
+      const token = makeToken({
+        sub: "google-oauth2|12345",
+        scope: "openid email feeding:read",
+        aud: [TEST_ENV.MCP_OAUTH_AUDIENCE, userinfoUrl]
+      });
+      responseBody = {
+        sub: "google-oauth2|12345",
+        email: "owner@example.com",
+        email_verified: true
+      };
+
+      const first = await mcpAuth.authenticateMcpRequest(makeRequest(token));
+      assert.equal(first.ok, true);
+      assert.equal(first.authInfo.role, "owner");
+      assert.equal(first.authInfo.email, "owner@example.com");
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, userinfoUrl);
+      assert.equal(requests[0].options.method, "GET");
+      assert.equal(requests[0].options.headers.Authorization, `Bearer ${token}`);
+      assert.equal(requests[0].options.headers.Accept, "application/json");
+      assert.ok(requests[0].options.signal);
+
+      const cached = await mcpAuth.authenticateMcpRequest(makeRequest(token));
+      assert.equal(cached.ok, true);
+      assert.equal(requests.length, 1);
+
+      const unauthorizedLookupToken = makeToken({
+        sub: "google-oauth2|no-openid",
+        scope: "feeding:read",
+        aud: TEST_ENV.MCP_OAUTH_AUDIENCE
+      });
+      const unauthorizedLookup = await mcpAuth.authenticateMcpRequest(makeRequest(unauthorizedLookupToken));
+      assert.equal(unauthorizedLookup.ok, false);
+      assert.equal(unauthorizedLookup.statusCode, 401);
+      assert.equal(requests.length, 1);
+
+      const unverifiedToken = makeToken({
+        sub: "google-oauth2|unverified",
+        scope: "openid feeding:read",
+        aud: [TEST_ENV.MCP_OAUTH_AUDIENCE, userinfoUrl]
+      });
+      responseBody = {
+        sub: "google-oauth2|unverified",
+        email: "owner@example.com",
+        email_verified: false
+      };
+      const unverified = await mcpAuth.authenticateMcpRequest(makeRequest(unverifiedToken));
+      assert.equal(unverified.ok, false);
+      assert.equal(unverified.statusCode, 401);
+      assert.doesNotMatch(JSON.stringify(unverified), /owner@example\.com|google-oauth2\|unverified/);
+
+      const mismatchedToken = makeToken({
+        sub: "google-oauth2|expected",
+        scope: "openid feeding:read",
+        aud: [TEST_ENV.MCP_OAUTH_AUDIENCE, userinfoUrl]
+      });
+      responseBody = {
+        sub: "google-oauth2|different",
+        email: "owner@example.com",
+        email_verified: true
+      };
+      const mismatched = await mcpAuth.authenticateMcpRequest(makeRequest(mismatchedToken));
+      assert.equal(mismatched.ok, false);
+      assert.equal(mismatched.statusCode, 401);
+      assert.doesNotMatch(JSON.stringify(mismatched), /owner@example\.com|google-oauth2\|different/);
+
+      const namespacedToken = makeToken({
+        sub: "google-oauth2|namespaced",
+        scope: "feeding:read",
+        aud: TEST_ENV.MCP_OAUTH_AUDIENCE,
+        extraClaims: {
+          "https://porshik.example.test/email": " OWNER@example.com ",
+          "https://porshik.example.test/email_verified": true
+        }
+      });
+      const namespaced = await mcpAuth.authenticateMcpRequest(makeRequest(namespacedToken));
+      assert.equal(namespaced.ok, true);
+      assert.equal(namespaced.authInfo.email, "owner@example.com");
+      assert.equal(requests.length, 3);
+
+      const standardEmailToken = makeToken({
+        sub: "google-oauth2|standard-email",
+        scope: "feeding:read",
+        aud: TEST_ENV.MCP_OAUTH_AUDIENCE,
+        extraClaims: { email: " OWNER@example.com ", email_verified: true }
+      });
+      const standardEmail = await mcpAuth.authenticateMcpRequest(makeRequest(standardEmailToken));
+      assert.equal(standardEmail.ok, true);
+      assert.equal(standardEmail.authInfo.email, "owner@example.com");
+
+      const unverifiedClaimToken = makeToken({
+        sub: "google-oauth2|unverified-claim",
+        scope: "feeding:read",
+        aud: TEST_ENV.MCP_OAUTH_AUDIENCE,
+        extraClaims: { email: "owner@example.com", email_verified: false }
+      });
+      const unverifiedClaim = await mcpAuth.authenticateMcpRequest(makeRequest(unverifiedClaimToken));
+      assert.equal(unverifiedClaim.ok, false);
+      assert.equal(unverifiedClaim.statusCode, 401);
+      assert.equal(requests.length, 3);
+
+      const loggedDiagnostics = JSON.stringify(warnings);
+      assert.doesNotMatch(loggedDiagnostics, /owner@example\.com|Bearer |google-oauth2\|/);
+      for (const [prefix, detail] of warnings) {
+        assert.equal(prefix, "[mcp-auth] rejected");
+        const diagnostic = JSON.parse(detail);
+        assert.equal(typeof diagnostic.status, "number");
+        assert.equal(typeof diagnostic.code, "string");
+        assert.equal(typeof diagnostic.reason, "string");
+        assert.equal(typeof diagnostic.hasSub, "boolean");
+        assert.equal(typeof diagnostic.hasEmail, "boolean");
+        assert.ok(Array.isArray(diagnostic.scopes));
+        assert.equal(typeof diagnostic.hasAud, "boolean");
+      }
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+    console.warn = previousWarn;
+    mcpAuth.resetMcpAuthForTests();
+  }
+});
+
+test("MCP and protected-resource endpoints allow CORS preflight before authentication", async () => {
+  const assertCorsPreflight = (response, methods) => {
+    assert.equal(response.statusCode, 204);
+    assert.equal(response.ended, true);
+    assert.equal(response.body, null);
+    assert.equal(response.headers["access-control-allow-origin"], "*");
+    assert.equal(response.headers["access-control-allow-methods"], methods);
+    assert.match(response.headers["access-control-allow-headers"], /Authorization/);
+    assert.match(response.headers["access-control-allow-headers"], /MCP-Protocol-Version/);
+    assert.match(response.headers["access-control-expose-headers"], /MCP-Protocol-Version/);
+    assert.match(response.headers["access-control-expose-headers"], /WWW-Authenticate/);
+    assert.equal(response.headers.vary, "Origin");
+  };
+
+  await withEnv({
+    ...TEST_ENV,
+    MCP_OAUTH_ISSUER: undefined,
+    MCP_OAUTH_HS256_SECRET: undefined,
+    MCP_OAUTH_JWKS_URI: undefined,
+    MCP_OAUTH_PUBLIC_KEY_PEM: undefined,
+    MCP_OAUTH_INTROSPECTION_URL: undefined,
+    MCP_ALLOWED_SUBJECTS: undefined,
+    MCP_IMPORTER_SUBJECTS: undefined
+  }, async () => {
+    const mcpResponse = createMockResponse();
+    await mcpHandler({ method: "OPTIONS", headers: {} }, mcpResponse);
+    assertCorsPreflight(mcpResponse, "GET, POST, OPTIONS");
+
+    const metadataResponse = createMockResponse();
+    metadataHandler({ method: "OPTIONS", headers: {} }, metadataResponse);
+    assertCorsPreflight(metadataResponse, "GET, HEAD, OPTIONS");
+  });
+});
+
+test("JWT issuer comparison normalizes trailing slashes and applies 60-second clock skew", async () => {
+  await withEnv({ ...TEST_ENV, MCP_OWNER_SUBJECTS: "owner-user", MCP_ALLOWED_SUBJECTS: undefined }, async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const withinSkew = makeToken({
+      sub: "owner-user",
+      iss: `${TEST_ENV.MCP_OAUTH_ISSUER}/`,
+      exp: now - 30,
+      nbf: now + 30
+    });
+    const accepted = await mcpAuth.authenticateMcpRequest({
+      headers: {
+        host: "porshik.example.test",
+        "x-forwarded-proto": "https",
+        authorization: `Bearer ${withinSkew}`
+      }
+    });
+    assert.equal(accepted.ok, true);
+
+    for (const token of [
+      makeToken({ sub: "owner-user", exp: now - 61 }),
+      makeToken({ sub: "owner-user", nbf: now + 120 }),
+      makeToken({ sub: "owner-user", exp: String(now + 3600) }),
+      makeToken({ sub: "owner-user", exp: null })
+    ]) {
+      const rejected = await mcpAuth.authenticateMcpRequest({
+        headers: {
+          host: "porshik.example.test",
+          "x-forwarded-proto": "https",
+          authorization: `Bearer ${token}`
+        }
+      });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.statusCode, 401);
+    }
   });
 });
 
@@ -786,7 +1140,7 @@ test("order recording enforces auto-import off by default, full-history dedup, c
       }, { token: importerToken });
       assert.equal(forbiddenManual.statusCode, 403);
 
-      // Owner without barfexpress:import cannot submit barfexpress_import
+      // Authorized non-importer without barfexpress:import cannot submit barfexpress_import
       const forbiddenImport = await callMcp({
         jsonrpc: "2.0",
         id: 31,
@@ -1095,13 +1449,19 @@ test("review regressions: fail-closed MCP config, payment-only confirmation, v5 
     const res = await callMcp({ jsonrpc: "2.0", id: 101, method: "tools/list" }, { token: makeToken() });
     assert.equal(res.statusCode, 503);
   });
-  await withEnv(TEST_ENV, async () => {
-    // Non-importer subject carrying barfexpress:import -> 403
+  await withEnv({ ...TEST_ENV, MCP_OWNER_SUBJECTS: undefined }, async () => {
+    // Non-owner authorized subject carrying barfexpress:import -> 403
     const nonImporterWithImport = await callMcp(
       { jsonrpc: "2.0", id: 102, method: "tools/list" },
-      { token: makeToken({ sub: "owner-user", scope: "feeding:read barfexpress:import" }) }
+      { token: makeToken({ sub: "reader-user", scope: "feeding:read barfexpress:import" }) }
     );
     assert.equal(nonImporterWithImport.statusCode, 403);
+
+    const importerWithInteractiveScope = await callMcp(
+      { jsonrpc: "2.0", id: 103, method: "tools/list" },
+      { token: makeToken({ sub: "barfexpress-importer", scope: "barfexpress:import feeding:read" }) }
+    );
+    assert.equal(importerWithInteractiveScope.statusCode, 403);
   });
 
   // 2, 3, 4, 5 with isolated in-memory DB

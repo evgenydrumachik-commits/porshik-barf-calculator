@@ -10,8 +10,25 @@ const {
   requireAnyScope
 } = require("./_mcp_auth");
 
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+
+function setCorsHeaders(response) {
+  response.setHeader("Access-Control-Allow-Origin", "*");
+  response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  response.setHeader(
+    "Access-Control-Allow-Headers",
+    "Accept, Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id"
+  );
+  response.setHeader("Access-Control-Expose-Headers", "MCP-Protocol-Version, WWW-Authenticate");
+  response.setHeader("Vary", "Origin");
+}
+
+function getRequestHeader(request, name) {
+  const expectedName = name.toLowerCase();
+  const matchingName = Object.keys(request?.headers || {}).find((headerName) => headerName.toLowerCase() === expectedName);
+  return matchingName ? request.headers[matchingName] : "";
+}
 
 const MCP_TOOLS = Object.freeze([
   {
@@ -237,12 +254,23 @@ async function executeTool(toolName, args, { authInfo }) {
 
 module.exports = async function handler(request, response) {
   response.setHeader("Cache-Control", "no-store");
+  setCorsHeaders(response);
 
+  if (request.method === "OPTIONS") {
+    response.status(204).end();
+    return;
+  }
   if (request.method !== "POST") {
-    response.setHeader("Allow", "POST");
+    response.setHeader("Allow", "POST, OPTIONS");
     response.status(405).json({ error: "Method not allowed" });
     return;
   }
+
+  const requestedProtocolVersion = String(getRequestHeader(request, "MCP-Protocol-Version") || "").trim();
+  const responseProtocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedProtocolVersion)
+    ? requestedProtocolVersion
+    : DEFAULT_PROTOCOL_VERSION;
+  response.setHeader("MCP-Protocol-Version", responseProtocolVersion);
 
   const auth = await authenticateMcpRequest(request);
   if (!auth.ok) {
@@ -271,15 +299,15 @@ module.exports = async function handler(request, response) {
 
   const { id, method, params = {} } = payload;
 
-  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+  if (id === undefined && method.startsWith("notifications/")) {
     response.status(202).end();
     return;
   }
 
   if (method === "initialize") {
-    const requestedVersion = String(params?.protocolVersion || "");
-    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
-      ? requestedVersion
+    const requestedInitializeVersion = String(params?.protocolVersion || "");
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedInitializeVersion)
+      ? requestedInitializeVersion
       : DEFAULT_PROTOCOL_VERSION;
     response.setHeader("MCP-Protocol-Version", protocolVersion);
     response.status(200).json(jsonRpcResult(id, {
