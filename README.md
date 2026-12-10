@@ -108,12 +108,24 @@ Google sign-in verifies the token issuer, audience when `GOOGLE_CLIENT_ID` is se
 
 The schema is defined in `db/schema.sql`:
 
-- `porschik_state` for the current diary, profile, and expenses
+- `porschik_state` for the current diary, profile, and legacy expenses
 - `porschik_backups` for immutable snapshots and daily restore points
 - `porschik_expense_snapshots` for expense history
+- `porschik_orders` and `porschik_order_items` for structured EUR food orders and deduplication keys
+- `porschik_mcp_operations` for idempotent MCP write operations
 - `porschik_audit` for change events
 - `porschik_users` for additional allowed email addresses
 - `porschik_sessions` for hashed remembered-session tokens
+
+### Closed MCP endpoint and companion skill
+
+The repository exposes a stateless Streamable HTTP MCP endpoint at `/api/mcp` and OAuth 2.1 Protected Resource Metadata at `/.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/api/mcp`).
+
+- **Auth**: Closed OAuth 2.1 Bearer tokens only (`MCP_OAUTH_ISSUER`, `MCP_OAUTH_AUDIENCE`, `MCP_OAUTH_AUTHORIZATION_SERVERS`, `MCP_OAUTH_JWKS_URI` or `MCP_OAUTH_PUBLIC_KEY_PEM` or `MCP_OAUTH_INTROSPECTION_URL`, `MCP_ALLOWED_SUBJECTS`, `MCP_IMPORTER_SUBJECTS`). Browser Google cookies are never accepted.
+- **Tools**: `get_feeding_summary` (`feeding:read`), `get_expense_summary` (`expenses:read`), `read_barf_data` (`feeding:read` / `expenses:read`), `write_diary_entry` (`diary:write`), `record_expense_order` (`orders:write` or `barfexpress:import`).
+- **Auto-import**: Disabled by default (`BARFEXPRESS_AUTO_IMPORT_ENABLED=false`). When disabled, `barfexpress:import` commit requests return `needs_review` without writing.
+- **Companion skill**: [`skills/porshik-barf/SKILL.md`](skills/porshik-barf/SKILL.md) provides thin workflow guidance for agents using the MCP tools.
+- **Backups**: Full backup export uses schema v5 (including structured orders and deduplication keys, without email bodies) while remaining compatible with schema v4 backups.
 
 To initialize the schema and import local development data, run `npm run migrate:neon` with `DATABASE_URL` or `POSTGRES_URL` set. The import is idempotent for its initial restore points. Automatic snapshots, daily backups, restore, expense history, audit events, profile image upload, and remembered sessions remain available.
 
